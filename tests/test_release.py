@@ -344,6 +344,23 @@ class FetchTests(Base):
         inventory = json.loads(Path(result["candidate"]).read_text(encoding="utf-8"))
         self.assertEqual(inventory["files"][rel], hashlib.sha256(b"fixture").hexdigest())
 
+    def test_a_member_name_shortened_by_the_zip_reader_is_refused(self):
+        name = b"toolkit-4.3.0/ordinary.txt_"
+        body = make_zip(extra={name.decode("ascii"): b"fixture"})
+        self.assertEqual(body.count(name), 2, "the name is in the local and central headers")
+        body = body.replace(name, name[:-1] + bytes(1))
+        with self.assertRaisesRegex(ValueError, "ZIP member name changed"):
+            release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertFalse((release.updates_home(self.root) / "4.3.0" / "unpacked").exists())
+
+    @unittest.skipUnless(os.name == "nt", "case-insensitive Windows directory names")
+    def test_differently_cased_directories_with_distinct_files_refuse(self):
+        body = make_zip(extra={"toolkit-4.3.0/Examples/first.txt": b"first",
+                              "toolkit-4.3.0/examples/second.txt": b"second"})
+        with self.assertRaisesRegex(ValueError, "ambiguous Windows release ZIP path"):
+            release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertFalse((release.updates_home(self.root) / "4.3.0" / "unpacked").exists())
+
     def test_unsafe_zips_refuse(self):
         link = zipfile.ZipInfo("toolkit-4.3.0/link")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
