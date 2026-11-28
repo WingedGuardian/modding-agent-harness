@@ -301,3 +301,18 @@ line naming the error), rather than refuse every edit. The module docstring list
 ## Development CI
 
 Start with a draft pull request for fast checks. Mark it ready for complete qualification; see [Contributing](CONTRIBUTING.md).
+## Housekeep command limits
+
+Toolkit Housekeep entry points can run long foreground and background work through
+`modding_harness.housekeep_budget.run`. It admits one command per toolkit root.
+Use it in a dedicated command process because it sets process-level limits.
+
+On Windows, the process and its children share a hard CPU cap of 0.75% of the machine
+and a 384 MiB committed-memory cap. Windows runs the worker at background priority.
+Its own I/O is paced toward 4 MiB/s of reads and writes combined and 400 operations/s.
+OS cache activity and individual native operations can burst between checkpoints.
+
+On POSIX, the worker uses low scheduling priority, an address-space limit, and
+cooperative CPU and metadata pacing. Linux also paces byte transfers using
+`/proc/self/io`. These cooperative limits track the command process. Native calls
+and subprocesses can perform work between checkpoints.
