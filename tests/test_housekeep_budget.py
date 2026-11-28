@@ -1,50 +1,57 @@
 import os
 import subprocess
 import sys
+import tempfile
+import unittest
 import zipfile
 from pathlib import Path
-
-import pytest
 
 from modding_harness import housekeep_budget as budget
 
 
-def test_paces_bytes_and_small_io_without_banking_idle_credit():
-    clock = [0.0]
-    counters = [(0, 0)]
-    sleeps = []
+class HousekeepBudgetTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp_path = Path(folder.name)
 
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock[0] += seconds
+    def test_paces_bytes_and_small_io_without_banking_idle_credit(self):
+        clock = [0.0]
+        counters = [(0, 0)]
+        sleeps = []
 
-    pacer = budget.DiskPacer(lambda: counters[0], lambda: clock[0], sleep)
-    clock[0] += 60
-    counters[0] = (budget.BYTE_RATE, 0)
-    pacer.checkpoint()
-    counters[0] = (budget.BYTE_RATE, budget.OPERATION_RATE)
-    pacer.checkpoint()
-    assert sleeps == pytest.approx([0.95, 0.95])
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        pacer = budget.DiskPacer(lambda: counters[0], lambda: clock[0], sleep)
+        clock[0] += 60
+        counters[0] = (budget.BYTE_RATE, 0)
+        pacer.checkpoint()
+        counters[0] = (budget.BYTE_RATE, budget.OPERATION_RATE)
+        pacer.checkpoint()
+        self.assertEqual(len(sleeps), 2)
+        for interval in sleeps:
+            self.assertAlmostEqual(interval, 0.95)
+
+    def test_single_slot_defers_a_second_process_and_reopens_after_exit(self):
+        script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
+                  "from modding_harness import housekeep_budget as b;"
+                  "sys.exit(b.run(Path(sys.argv[2]), lambda: 0, busy_code=17))")
+        argv = [sys.executable, "-B", "-c", script, str(Path(budget.__file__).parents[1]), str(self.tmp_path)]
+        flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        with budget.worker_slot(self.tmp_path) as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(subprocess.run(argv, **flags, timeout=15).returncode, 17)
+        self.assertEqual(subprocess.run(argv, **flags, timeout=15).returncode, 0)
 
 
-def test_single_slot_defers_a_second_process_and_reopens_after_exit(tmp_path):
-    script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
-              "from modding_harness import housekeep_budget as b;"
-              "sys.exit(b.run(Path(sys.argv[2]), lambda: 0, busy_code=17))")
-    argv = [sys.executable, "-B", "-c", script, str(Path(budget.__file__).parents[1]), str(tmp_path)]
-    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-    with budget.worker_slot(tmp_path) as acquired:
-        assert acquired
-        assert subprocess.run(argv, **flags, timeout=15).returncode == 17
-    assert subprocess.run(argv, **flags, timeout=15).returncode == 0
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows process I/O accounting")
-def test_windows_budget_paces_a_real_zip_read(tmp_path):
-    archive = tmp_path / "probe.zip"
-    with zipfile.ZipFile(archive, "w") as zip_file:
-        zip_file.writestr("payload", b"a" * (8 * 1024**2))
-    script = """
+    @unittest.skipUnless(os.name == "nt", "Windows process I/O accounting")
+    def test_windows_budget_paces_a_real_zip_read(self):
+        archive = self.tmp_path / "probe.zip"
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("payload", b"a" * (8 * 1024**2))
+        script = """
 import ctypes as c
 import sys, time, zipfile
 from ctypes import wintypes as w
@@ -66,7 +73,7 @@ with windows_budget() as job:
     assert elapsed >= 1.7, elapsed
     print(elapsed)
 """
-    argv = [sys.executable, "-B", "-c", script, str(Path(budget.__file__).parents[1]), str(archive)]
-    result = subprocess.run(argv, capture_output=True, text=True,
-                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
-    assert result.returncode == 0, result.stderr
+        argv = [sys.executable, "-B", "-c", script, str(Path(budget.__file__).parents[1]), str(archive)]
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
