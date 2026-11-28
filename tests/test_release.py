@@ -323,6 +323,44 @@ class FetchTests(Base):
         with self.assertRaisesRegex(ValueError, "damaged"):
             release.fetch(self.root, profile(), FakeGitHub(body=bytes(body)))
 
+    @unittest.skipUnless(os.name == "nt", "Windows filename rules")
+    def test_windows_names_that_cannot_be_preserved_refuse_before_unpacking(self):
+        work = release.updates_home(self.root) / "4.3.0"
+        for name in ("ordinary.txt.", "nested /notes.txt", "AUX.txt", "file?.txt"):
+            with self.subTest(name):
+                body = make_zip(extra={"toolkit-4.3.0/" + name: b"fixture"})
+                before = self.installed_bytes()
+                with self.assertRaisesRegex(ValueError, "Windows release ZIP name"):
+                    release.fetch(self.root, profile(), FakeGitHub(body=body))
+                self.assertFalse((work / "unpacked").exists())
+                self.assertFalse((work / "candidate.json").exists())
+                self.assertEqual(self.installed_bytes(), before)
+
+    def test_ordinary_nested_release_name_survives_extraction_and_inventory(self):
+        rel = "nested folder/ordinary.txt"
+        body = make_zip(extra={"toolkit-4.3.0/" + rel: b"fixture"})
+        result = release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertEqual((Path(result["source"]) / rel).read_bytes(), b"fixture")
+        inventory = json.loads(Path(result["candidate"]).read_text(encoding="utf-8"))
+        self.assertEqual(inventory["files"][rel], hashlib.sha256(b"fixture").hexdigest())
+
+    def test_a_member_name_shortened_by_the_zip_reader_is_refused(self):
+        name = b"toolkit-4.3.0/ordinary.txt_"
+        body = make_zip(extra={name.decode("ascii"): b"fixture"})
+        self.assertEqual(body.count(name), 2, "the name is in the local and central headers")
+        body = body.replace(name, name[:-1] + bytes(1))
+        with self.assertRaisesRegex(ValueError, "ZIP member name changed"):
+            release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertFalse((release.updates_home(self.root) / "4.3.0" / "unpacked").exists())
+
+    @unittest.skipUnless(os.name == "nt", "case-insensitive Windows directory names")
+    def test_differently_cased_directories_with_distinct_files_refuse(self):
+        body = make_zip(extra={"toolkit-4.3.0/Examples/first.txt": b"first",
+                              "toolkit-4.3.0/examples/second.txt": b"second"})
+        with self.assertRaisesRegex(ValueError, "ambiguous Windows release ZIP path"):
+            release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertFalse((release.updates_home(self.root) / "4.3.0" / "unpacked").exists())
+
     def test_unsafe_zips_refuse(self):
         link = zipfile.ZipInfo("toolkit-4.3.0/link")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16

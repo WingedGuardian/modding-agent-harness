@@ -270,11 +270,20 @@ class EndToEndTests(Base):
         result = self.run_command(*self.apply_command(staged), policy=self.policy("fail-if-v2"))
         self.assertIs(result["ok"], False)
         self.assertIs(result["rolled_back"], True)
+        self.assertIs(result["recovery_verified"], True)
         self.assertEqual(guarded_update.exit_code(result), 1)                       # rolled back is still a failed update
         self.assertEqual(self.installed(), before)                                  # every byte, version included
         self.assertEqual(profile().installed_version(self.root), "4.2.0")
         self.assertIn("rolled back", result["report"])
         self.assertIsNone(guarded_update.session_note(self.root))                   # a clean rollback leaves no marker
+
+    def test_e2e_unverified_recovery_can_still_have_restored_the_files(self):
+        staged = self.stage(self.github(b"guard v2\n"))
+        result = self.run_command(*self.apply_command(staged), policy=self.policy("fail"))
+        self.assertIs(result["ok"], False)
+        self.assertIs(result["rolled_back"], True)
+        self.assertIs(result["recovery_verified"], False)
+        self.assertTrue((self.root / FAILED).is_file())
 
     def test_e2e_kill_leaves_the_in_flight_record_and_the_next_stage_exits_2(self):
         staged = self.stage(self.github(b"guard v2\n"))
