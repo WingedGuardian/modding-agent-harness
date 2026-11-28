@@ -323,6 +323,27 @@ class FetchTests(Base):
         with self.assertRaisesRegex(ValueError, "damaged"):
             release.fetch(self.root, profile(), FakeGitHub(body=bytes(body)))
 
+    @unittest.skipUnless(os.name == "nt", "Windows filename rules")
+    def test_windows_names_that_cannot_be_preserved_refuse_before_unpacking(self):
+        work = release.updates_home(self.root) / "4.3.0"
+        for name in ("ordinary.txt.", "nested /notes.txt", "AUX.txt", "file?.txt"):
+            with self.subTest(name):
+                body = make_zip(extra={"toolkit-4.3.0/" + name: b"fixture"})
+                before = self.installed_bytes()
+                with self.assertRaisesRegex(ValueError, "Windows release ZIP name"):
+                    release.fetch(self.root, profile(), FakeGitHub(body=body))
+                self.assertFalse((work / "unpacked").exists())
+                self.assertFalse((work / "candidate.json").exists())
+                self.assertEqual(self.installed_bytes(), before)
+
+    def test_ordinary_nested_release_name_survives_extraction_and_inventory(self):
+        rel = "nested folder/ordinary.txt"
+        body = make_zip(extra={"toolkit-4.3.0/" + rel: b"fixture"})
+        result = release.fetch(self.root, profile(), FakeGitHub(body=body))
+        self.assertEqual((Path(result["source"]) / rel).read_bytes(), b"fixture")
+        inventory = json.loads(Path(result["candidate"]).read_text(encoding="utf-8"))
+        self.assertEqual(inventory["files"][rel], hashlib.sha256(b"fixture").hexdigest())
+
     def test_unsafe_zips_refuse(self):
         link = zipfile.ZipInfo("toolkit-4.3.0/link")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16

@@ -260,6 +260,15 @@ def note(root, profile, environ=None, mark=True):
         return ""
 
 
+_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.IGNORECASE)
+
+
+def _windows_zip_component_is_unsafe(part):
+    return (part.endswith((" ", "."))
+            or any(ord(char) < 32 or char in '<>:"|?*' for char in part)
+            or _WINDOWS_DEVICE.fullmatch(part.partition(".")[0].rstrip(" ")) is not None)
+
+
 def _safe_members(archive):
     """Every entry under ONE root folder, no links, no unsafe names, within the size budget; returns (root, files)."""
     files, roots, total = {}, set(), 0
@@ -273,6 +282,8 @@ def _safe_members(archive):
         parts = name.rstrip("/").split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise ValueError("unsafe entry name in the release zip: " + name)
+        if os.name == "nt" and any(_windows_zip_component_is_unsafe(part) for part in parts):
+            raise ValueError("unsafe Windows release ZIP name: " + name)
         roots.add(parts[0])
         if info.is_dir():
             continue
