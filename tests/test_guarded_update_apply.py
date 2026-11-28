@@ -214,6 +214,7 @@ class RunTests(ApplyBase):
         applied = self.apply(staged, accept_guard_changes=True, notes_files=("NOTES.md",))
         self.assertTrue(applied.ok, applied.report)
         self.assertFalse(applied.rolled_back)
+        self.assertFalse(applied.recovery_verified)
         self.assertRegex(applied.operation, r"^[0-9a-f]{32}$")
         self.assertEqual(self.journals(), [applied.operation])
         self.assertEqual(self.names(), ["setup", "canary"])
@@ -238,6 +239,7 @@ class RunTests(ApplyBase):
         applied = self.apply(staged, policy=self.policy(canary="fail-if-v2"), accept_guard_changes=True)
         self.assertFalse(applied.ok)
         self.assertTrue(applied.rolled_back)
+        self.assertTrue(applied.recovery_verified)
         # new canary failed; then the installed setup re-deploys from the restored files, then the old canary
         self.assertEqual(self.names(), ["setup", "canary", "setup", "canary"])
         self.assertEqual(self.installed(), before)                                   # every byte, nothing left over
@@ -274,6 +276,7 @@ class RunTests(ApplyBase):
         applied = self.apply(staged, policy=policy, accept_guard_changes=True)
         self.assertFalse(applied.ok)
         self.assertTrue(applied.rolled_back)
+        self.assertFalse(applied.recovery_verified)
         self.assertEqual(self.installed(), before)
         self.assertIn("could not start", applied.report)
         # The installed setup is the missing one, so re-deploying the restored toolkit fails too: fail closed.
@@ -329,6 +332,7 @@ class RunTests(ApplyBase):
         applied = self.apply(staged, policy=self.policy(canary="fail"), accept_guard_changes=True)
         self.assertFalse(applied.ok)
         self.assertTrue(applied.rolled_back)
+        self.assertFalse(applied.recovery_verified)
         self.assertEqual(self.names(), ["setup", "canary", "setup", "canary"])
         marker = json.loads((self.root / FAILED).read_text(encoding="utf-8"))
         self.assertEqual(marker["operation"], applied.operation)
@@ -354,6 +358,7 @@ class RunTests(ApplyBase):
             applied = self.apply(staged, policy=self.policy(canary="fail"), accept_guard_changes=True)
         self.assertFalse(applied.ok)
         self.assertFalse(applied.rolled_back)
+        self.assertFalse(applied.recovery_verified)
         marker = json.loads((self.root / FAILED).read_text(encoding="utf-8"))
         self.assertEqual(marker["failed_step"], "rollback")
         self.assertEqual(marker["operation"], applied.operation)
