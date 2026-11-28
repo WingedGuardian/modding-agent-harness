@@ -188,15 +188,16 @@ def windows_budget():
 
 def run(root, operation, *, busy_code=0):
     """Run one Housekeep CLI command under the default budget."""
-    try:
-        with worker_slot(root) as acquired:
+    with ExitStack() as stack:
+        try:
+            acquired = stack.enter_context(worker_slot(root))
             if not acquired:
                 if busy_code:
                     print("housekeep: another worker is active", file=sys.stderr)
                 return busy_code
             budget = windows_budget if os.name == "nt" else posix_budget
-            with budget():
-                return operation()
-    except (OSError, ValueError) as exc:
-        print(f"housekeep resource budget: {exc}", file=sys.stderr)
-        return 1
+            stack.enter_context(budget())
+        except (OSError, ValueError) as exc:
+            print(f"housekeep resource budget: {exc}", file=sys.stderr)
+            return 1
+        return operation()
