@@ -136,6 +136,13 @@ class BudgetScopeTests(unittest.TestCase):
         self.assertEqual(budget.run(self.root, lambda: 7, directed=True, wait=20), 7)
         self.assertEqual(self.calls, ["below-normal"])
 
+    def test_a_directed_command_holds_the_slot_while_it_works(self):
+        def probe():
+            with budget.worker_slot(self.root) as acquired:
+                return 9 if acquired else 0
+        self.assertEqual(budget.run(self.root, probe, directed=True, wait=0), 0)
+        self.assertEqual(budget.run(self.root, probe), 0)   # and so does the background run
+
     def test_the_background_run_still_skips_a_busy_slot_at_once(self):
         with budget.worker_slot(self.root) as acquired:
             self.assertTrue(acquired)
