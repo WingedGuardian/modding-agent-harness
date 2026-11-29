@@ -338,6 +338,82 @@ class RecycleTimeoutTests(unittest.TestCase):
         self.assertTrue(_gone_soon(trees[0].proc.pid), "the worker survived its timeout")
 
     @unittest.skipUnless(os.name == "nt", "trailing dots and spaces are stripped only by Windows")
+    def test_a_folder_ending_in_a_dot_in_the_middle_of_the_path_is_left_in_place(self):
+        prefix = "\\\\?\\" + os.path.realpath(str(self.root))
+        plain = self.root / "a"
+        plain.mkdir()
+        (plain / "file").write_bytes(b"the plain folder's file")
+        for folder in ("a.", "a "):
+            exact = prefix + "\\" + folder
+            os.mkdir(exact)  # only a \\?\ path can create these names
+            with open(exact + "\\file", "wb") as made:
+                made.write(b"the odd folder's file")
+            self.addCleanup(os.rmdir, exact)  # cleanups run last-in first-out: the file goes first
+            self.addCleanup(os.remove, exact + "\\file")
+            for spelled in (str(self.root) + "\\" + folder + "\\file", exact + "\\file"):
+                result = windows_recycle.recycle([spelled])
+                self.assertTrue(result[spelled].startswith("left in place"), result)
+                self.assertTrue(os.path.exists(exact + "\\file"), "the odd folder's file went")
+                self.assertEqual((plain / "file").read_bytes(), b"the plain folder's file", "the wrong file went")
+
+    def test_the_bin_lookup_finds_dotfiles_and_extensionless_payloads(self):
+        owner = self.root / "fake-bin" / "S-1-5-21-fixture"
+        owner.mkdir(parents=True)
+        root = str(self.root / "fake-bin")
+        decoy = owner / "$RDECOY.txt"
+        decoy.write_bytes(b"another recycled item")
+        (owner / "$IDECOY.txt").write_bytes(_bin_info_v2("C:\\elsewhere\\decoy.txt"))
+        # A dotfile (splitext sees no extension, the $R name keeps ".gitignore") and a dotted folder whose $R
+        # name kept no extension: neither may be skipped.
+        for name, payload_name in ((".gitignore", "$RX1.gitignore"), ("folder.v2", "$RX2")):
+            item = self.root / name
+            if name == "folder.v2":
+                item.mkdir()
+            else:
+                item.write_bytes(b"fixture")
+            prior = item.lstat()
+            expected = windows_recycle._record_spelling(item)
+            payload = owner / payload_name
+            os.rename(item, payload)  # a rename keeps the identity, as RecycleItem's does
+            (owner / ("$I" + payload_name[2:])).write_bytes(_bin_info_v2(expected))
+            self.assertEqual(windows_recycle._find_in_bin(str(item), prior, root, expected), payload, name)
+
+    def test_a_command_may_start_with_a_path_object(self):
+        quick = [Path(sys.executable), "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        self.assertEqual(windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick), (None, False))
+
+    def test_the_request_is_written_in_full_even_in_pieces(self):
+        class Trickle:
+            def __init__(self):
+                self.data, self.closed = b"", False
+
+            def write(self, chunk):
+                piece = bytes(chunk[:7])  # an unbuffered pipe may take only part of a write
+                self.data += piece
+                return len(piece)
+
+            def close(self):
+                self.closed = True
+
+        stdin = Trickle()
+        tree = type("Tree", (), {})()
+        tree.proc = type("Proc", (), {"stdin": stdin})()
+        request = b'{"path": "' + b"x" * 500 + b'"}'
+        self.assertTrue(windows_recycle._deliver(tree, request, time.monotonic() + 10))
+        self.assertEqual(stdin.data, request)
+        self.assertTrue(stdin.closed)
+
+    def test_a_caller_running_in_its_configured_temp_directory_is_not_refused(self):
+        folder = self.root / "tmp"
+        folder.mkdir()
+        quick = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        with patch.object(tempfile, "tempdir", str(folder)), \
+                patch.object(windows_recycle.os, "getcwd", return_value=str(folder)), \
+                patch.dict(os.environ, {"TEMP": str(folder), "TMP": str(folder), "TMPDIR": str(folder)}):
+            self.assertEqual(windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick), (None, False))
+        self.assertEqual(os.listdir(folder), [])
+
+    @unittest.skipUnless(os.name == "nt", "trailing dots and spaces are stripped only by Windows")
     def test_a_name_ending_in_a_dot_or_space_is_left_in_place(self):
         prefix = "\\\\?\\" + os.path.realpath(str(self.root))
         sibling = self.root / "name"

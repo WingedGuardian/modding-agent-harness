@@ -316,6 +316,17 @@ def _taskkill_command(pid):
     return [os.path.join(system, "taskkill.exe"), "/T", "/F", "/PID", str(pid)]
 
 
+def _temp_fell_back_to_cwd(folder):
+    """True when ``folder`` is the working directory and no TMPDIR/TEMP/TMP names it: tempfile fell back to
+    cwd. A caller that runs in its own configured temp directory is not refused."""
+    def same(path):
+        return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(folder))
+
+    if not same(os.getcwd()):
+        return False
+    return not any(os.environ.get(name) and same(os.environ[name]) for name in ("TMPDIR", "TEMP", "TMP"))
+
+
 class _BasicLimits(c.Structure):
     _fields_ = [("per_process_user_time", c.c_int64), ("per_job_user_time", c.c_int64), ("flags", _DWORD),
                 ("min_working_set", c.c_size_t), ("max_working_set", c.c_size_t), ("active_processes", _DWORD),
@@ -340,7 +351,7 @@ class _ProcessTree:
         self.writer = None
         self.stop_tried = False
         folder = tempfile.gettempdir()
-        if os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(os.getcwd())):
+        if _temp_fell_back_to_cwd(folder):
             raise OSError("the temporary directory is the working directory; worker output was not created there")
         self.out = tempfile.TemporaryFile(dir=folder)
         try:
@@ -445,29 +456,29 @@ def _find_in_bin(path, prior, root=None, expected=None):
         return None
     if expected is None:
         expected = _record_spelling(path)
-    # A $R name keeps the item's extension, so only those entries are worth an lstat (a full Bin can hold
-    # thousands). A wrong guess here can only make an item "unknown", never "recycled".
-    suffix = os.path.splitext(expected)[1].casefold()
     try:
         owners = list(os.scandir(root))
     except OSError:
         return None
+    candidates = []
     for owner in owners:
         try:
-            entries = list(os.scandir(owner.path))
+            candidates.extend((owner, entry) for entry in os.scandir(owner.path) if entry.name.upper().startswith("$R"))
         except OSError:
             continue
-        for entry in entries:
-            if not entry.name.upper().startswith("$R") or os.path.splitext(entry.name[2:])[1].casefold() != suffix:
-                continue
-            try:
-                info = os.lstat(entry.path)
-            except OSError:
-                continue
-            if (info.st_dev, info.st_ino) != (prior.st_dev, prior.st_ino):
-                continue
-            if _same_record(_bin_record(os.path.join(owner.path, "$I" + entry.name[2:])), expected):
-                return Path(entry.path)
+    # A $R name usually keeps the item's extension, so those entries are tried first (a full Bin can hold
+    # thousands). Only the ORDER uses it: dotfiles, dotted folders and odd names are still found among the rest.
+    suffix = os.path.splitext(expected)[1].casefold()
+    candidates.sort(key=lambda pair: os.path.splitext(pair[1].name[2:])[1].casefold() != suffix)
+    for owner, entry in candidates:
+        try:
+            info = os.lstat(entry.path)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) != (prior.st_dev, prior.st_ino):
+            continue
+        if _same_record(_bin_record(os.path.join(owner.path, "$I" + entry.name[2:])), expected):
+            return Path(entry.path)
     return None
 
 
@@ -498,7 +509,7 @@ def _stop(tree):
 
 def _start(commands):
     """Start the first command that can be launched; a missing or unlaunchable interpreter tries the next."""
-    commands = [commands] if commands and isinstance(commands[0], str) else list(commands)
+    commands = [commands] if commands and isinstance(commands[0], (str, os.PathLike)) else list(commands)
     for index, command in enumerate(commands):
         try:
             return _ProcessTree(command)
@@ -513,7 +524,10 @@ def _deliver(tree, request, deadline):
     Return True once it is written (or the worker is gone), False if the write is still blocked."""
     def write():
         try:
-            tree.proc.stdin.write(request)
+            remaining = memoryview(request)
+            while remaining:  # an unbuffered write may take only part of it
+                written = tree.proc.stdin.write(remaining)
+                remaining = remaining[written or 0:]
             tree.proc.stdin.close()
         except (OSError, ValueError):  # the worker exited or the pipe closed: its exit says the rest
             pass
@@ -556,13 +570,14 @@ def _run_item(path, prior, timeout, commands, expected=None):
 
 
 def _strips_to_another_name(path):
-    """True when the last component ends in '.' or ' ': Win32 path normalisation drops it, so the spelled item
-    and the one the Shell would act on can differ (``name.`` beside ``name``)."""
+    """True when any component (not ``.`` or ``..``) ends in '.' or ' ': Win32 path normalisation drops it, in a
+    folder in the middle as well as in the item, so the spelled item and the one the Shell would act on can
+    differ (``a.\\file`` beside ``a\\file``)."""
     spelled = str(path)
     if spelled.startswith("\\\\?\\"):
         spelled = spelled[4:]
-    leaf = spelled.replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1]
-    return bool(leaf) and leaf[-1] in ". "
+    parts = spelled.replace("/", "\\").split("\\")
+    return any(part and part not in (".", "..") and part[-1] in ". " for part in parts)
 
 
 def recycle(paths, timeout=DEFAULT_ITEM_TIMEOUT, *, _command=None):
@@ -587,8 +602,8 @@ def recycle(paths, timeout=DEFAULT_ITEM_TIMEOUT, *, _command=None):
             results[path] = f"left in place: not attempted after {streak} consecutive recycle timeouts"
             continue
         if os.name == "nt" and _strips_to_another_name(path):
-            results[path] = ("left in place: its name ends in a dot or a space, which Windows strips, so the "
-                             "recycle could act on a different item")
+            results[path] = ("left in place: a part of its path ends in a dot or a space, which Windows strips, "
+                             "so the recycle could act on a different item")
             continue
         try:
             prior = os.lstat(os.path.abspath(path))
