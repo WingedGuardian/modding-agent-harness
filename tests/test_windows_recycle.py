@@ -11,18 +11,39 @@ from unittest.mock import Mock, patch
 
 from modding_harness import windows_recycle
 
-# A fake worker that stalls like a hung RecycleItem: it starts a grandchild (hidden), records both pids, and
-# sleeps. It never touches the item.
+# A fake worker that stalls like a hung RecycleItem: it starts a hidden grandchild, records its own pid, the
+# grandchild's and (on Windows) its own conhost.exe, then sleeps. It never touches the item.
 HANG_WORKER = r'''
-import os, subprocess, sys, time
+import ctypes, os, subprocess, sys, time
 flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
 grandchild = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               **flags)
+hosts = []
+if os.name == "nt":
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("usage", ctypes.c_uint32), ("pid", ctypes.c_uint32),
+                    ("heap", ctypes.c_void_p), ("module", ctypes.c_uint32), ("threads", ctypes.c_uint32),
+                    ("parent", ctypes.c_uint32), ("priority", ctypes.c_long), ("flags", ctypes.c_uint32),
+                    ("exe", ctypes.c_wchar * 260)]
+    k = ctypes.WinDLL("kernel32")
+    k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = (ctypes.c_void_p, ctypes.POINTER(Entry))
+    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+    snap = k.CreateToolhelp32Snapshot(2, 0)
+    entry = Entry(size=ctypes.sizeof(Entry))
+    more = k.Process32FirstW(snap, ctypes.byref(entry))
+    while more:
+        if entry.parent == os.getpid() and entry.exe.lower() == "conhost.exe":
+            hosts.append(entry.pid)
+        more = k.Process32NextW(snap, ctypes.byref(entry))
+    k.CloseHandle(snap)
 with open(sys.argv[1], "w") as pids:
-    pids.write("%d %d" % (os.getpid(), grandchild.pid))
+    pids.write(" ".join(str(pid) for pid in [os.getpid(), grandchild.pid, *hosts]))
 time.sleep(120)
 '''
+
+
 
 
 def _alive(pid):
@@ -94,19 +115,18 @@ class RecycleTimeoutTests(unittest.TestCase):
 
     def test_hanging_worker_returns_within_timeout_and_its_process_tree_is_gone(self):
         timeout = 2.0
-        hosts = windows_recycle._console_hosts() if os.name == "nt" else set()
         started = time.monotonic()
         result = windows_recycle.recycle([self.item], timeout=timeout, _command=self.hang)
         elapsed = time.monotonic() - started
-        child, grandchild = self._pids()
+        child, grandchild, *hosts = self._pids()
         self.assertLess(elapsed, timeout + 5.0)
         self.assertEqual(result, {str(self.item): "left in place: recycle timed out"})
         self.assertEqual(self.item.read_bytes(), b"scratch fixture")
         self.assertTrue(_gone_soon(child), "the worker survived its timeout")
         self.assertTrue(_gone_soon(grandchild), "the worker's child survived: the tree was not killed")
-        if os.name == "nt":  # a console-less caller owns the worker's hidden conhost.exe; it must go too
-            for host in windows_recycle._console_hosts() - hosts:
-                self.addCleanup(_stop_if_alive, host)
+        if os.name == "nt":  # a CREATE_NO_WINDOW worker starts its own hidden conhost.exe; it must go too
+            self.assertTrue(hosts, "the hidden worker reported no console host")
+            for host in hosts:
                 self.assertTrue(_gone_soon(host), "the worker's console host survived its timeout")
 
     def test_timeout_never_deletes_a_file_or_a_directory(self):

@@ -219,35 +219,6 @@ def _worker_command():
     return [sys.executable, "-I", "-B", os.path.abspath(__file__), "--recycle-worker"]
 
 
-class _ProcessEntry(c.Structure):
-    _fields_ = [("size", _DWORD), ("usage", _DWORD), ("pid", _DWORD), ("heap", _PTR), ("module", _DWORD),
-                ("threads", _DWORD), ("parent", _DWORD), ("priority", c.c_long), ("flags", _DWORD),
-                ("exe", c.c_wchar * 260)]
-
-
-def _console_hosts():
-    """Return the pids of conhost.exe processes whose parent is this process (Toolhelp; starts nothing)."""
-    kernel = c.WinDLL("kernel32")
-    snapshot = _api(kernel, "CreateToolhelp32Snapshot", _PTR, _DWORD, _DWORD)
-    first = _api(kernel, "Process32FirstW", c.c_int, _PTR, c.POINTER(_ProcessEntry))
-    following = _api(kernel, "Process32NextW", c.c_int, _PTR, c.POINTER(_ProcessEntry))
-    close = _api(kernel, "CloseHandle", c.c_int, _PTR)
-    handle = snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
-    if not handle or handle == c.c_void_p(-1).value:
-        return set()
-    found, me = set(), os.getpid()
-    try:
-        entry = _ProcessEntry(size=c.sizeof(_ProcessEntry))
-        more = first(handle, c.byref(entry))
-        while more:
-            if entry.parent == me and entry.exe.casefold() == "conhost.exe":
-                found.add(entry.pid)
-            more = following(handle, c.byref(entry))
-    finally:
-        close(handle)
-    return found
-
-
 class _ProcessTree:
     """Own one hidden child and everything it starts, so a timeout can stop all of it and nothing else."""
 
@@ -258,16 +229,12 @@ class _ProcessTree:
         else:
             options["start_new_session"] = True
         self.job = None
-        hosts = _console_hosts() if os.name == "nt" else set()
         self.proc = subprocess.Popen(command, **options)
         if os.name == "nt":
-            # When this process has no console of its own, Windows starts a hidden conhost.exe for the
-            # child as OUR child, outside any job we make afterwards. Measured: once the worker is killed,
-            # that host lingers until this process exits. It joins the job so the kill takes it too.
-            self.job = self._job_for(self.proc.pid, _console_hosts() - hosts)
+            self.job = self._job_for(self.proc.pid)
 
     @staticmethod
-    def _job_for(pid, hosts=()):
+    def _job_for(pid):
         # The worker blocks on stdin before doing anything, so assigning it here, before the request is
         # written, puts every process it later starts into the same job.
         kernel = c.WinDLL("kernel32")
@@ -275,24 +242,18 @@ class _ProcessTree:
         open_process = _api(kernel, "OpenProcess", _PTR, _DWORD, c.c_int, _DWORD)
         assign = _api(kernel, "AssignProcessToJobObject", c.c_int, _PTR, _PTR)
         close = _api(kernel, "CloseHandle", c.c_int, _PTR)
-
-        def join(job, member):
-            process = open_process(0x0001 | 0x0100, 0, member)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
-            try:
-                return bool(process and assign(job, process))
-            finally:
-                if process:
-                    close(process)
-
         job = create(None, None)
         if not job:
             return None
-        if not join(job, pid):
-            close(job)
-            return None
-        for host in hosts:
-            join(job, host)  # best effort: a host that already exited needs no kill
-        return job
+        process = open_process(0x0001 | 0x0100, 0, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        try:
+            if process and assign(job, process):
+                return job
+        finally:
+            if process:
+                close(process)
+        close(job)
+        return None
 
     def kill_tree(self):
         if os.name == "nt":
