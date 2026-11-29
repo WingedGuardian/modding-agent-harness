@@ -1,8 +1,10 @@
 import ctypes
+import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -189,8 +191,9 @@ class RecycleTimeoutTests(unittest.TestCase):
             item.write_bytes(b"batch fixture")
         stuck = subprocess.TimeoutExpired("taskkill", 10)
         started = time.monotonic()
-        with patch.object(windows_recycle._ProcessTree, "kill_tree", side_effect=stuck):
+        with patch.object(windows_recycle._ProcessTree, "kill_tree", side_effect=stuck) as kill:
             result = windows_recycle.recycle(items, timeout=1.0, _command=self.hang)
+        self.assertEqual(kill.call_count, windows_recycle.MAX_CONSECUTIVE_TIMEOUTS, "one kill attempt per item")
         # A worker nobody could kill must not hold the caller past its own timeout either.
         self.assertLess(time.monotonic() - started, windows_recycle.MAX_CONSECUTIVE_TIMEOUTS * 1.0 + 15.0)
         for item in items[:-1]:
@@ -210,7 +213,7 @@ class RecycleTimeoutTests(unittest.TestCase):
         # This worker ignores stdin: one that waits for its request would exit on its own once its pipe closed.
         sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"]
         with patch.object(windows_recycle._ProcessTree, "__init__", record), \
-                patch.object(windows_recycle.subprocess.Popen, "communicate", side_effect=KeyboardInterrupt):
+                patch.object(windows_recycle, "_deliver", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 windows_recycle._run_item(str(self.item), self.item.lstat(), 30, sleeper)
         self.addCleanup(_stop_if_alive, trees[0].proc.pid)
@@ -251,14 +254,180 @@ class RecycleTimeoutTests(unittest.TestCase):
         self.assertTrue(limits.basic.flags & 0x400, "no JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION")
 
     @unittest.skipUnless(os.name == "nt", "error modes belong to Windows")
-    def test_the_worker_suppresses_error_dialogs(self):
-        # The error mode is inherited, so the probe clears it first: a caller that already set it proves nothing.
-        probe = ("import ctypes, sys; sys.path.insert(0, sys.argv[1]); from modding_harness import windows_recycle "
-                 "as w; k = ctypes.WinDLL('kernel32'); k.SetErrorMode(0); w._quiet_errors(); print(k.GetErrorMode())")
-        out = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(Path(windows_recycle.__file__).parents[1])],
-                             capture_output=True, text=True, timeout=60, creationflags=0x08000000, check=True)
-        mode = int(out.stdout.strip())
-        self.assertEqual(mode & 0x3, 0x3, "SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX not set")
+    def test_the_real_worker_suppresses_error_dialogs(self):
+        # The error mode is inherited, so the launcher clears it before starting the real worker: a caller that
+        # already set it would prove nothing. The worker reports the mode it runs with.
+        launcher = ("import ctypes, json, subprocess, sys; ctypes.WinDLL('kernel32').SetErrorMode(0); "
+                    "r = subprocess.run(json.loads(sys.argv[1]), input=sys.argv[2].encode(), capture_output=True, "
+                    "creationflags=0x08000000, timeout=60); sys.stdout.write(r.stdout.decode())")
+        request = '{"path": "%s"}' % str(self.root / "missing").replace("\\", "\\\\")
+        out = subprocess.run([sys.executable, "-I", "-B", "-c", launcher,
+                              json.dumps(windows_recycle._worker_command()), request],
+                             capture_output=True, text=True, timeout=90, creationflags=0x08000000, check=True)
+        reply = json.loads(out.stdout)
+        self.assertEqual(reply["error_mode"] & 0x3, 0x3, "the worker did not set its error mode")
+        self.assertTrue(reply["error"], "a failed recycle must report a non-empty error")
+
+    def test_the_worker_interpreter_is_picked_and_falls_back(self):
+        base = self.root / "python-base.exe"
+        base.write_bytes(b"")  # only has to exist: picking never runs it
+        other = self.root / "not-an-interpreter.exe"
+        other.write_bytes(b"")
+        pick = windows_recycle._interpreters
+        with patch.object(sys, "prefix", "venv"), patch.object(sys, "base_prefix", "base"):
+            with patch.object(sys, "_base_executable", str(base), create=True):
+                self.assertEqual(pick(), [str(base), sys.executable], "a venv starts its base interpreter first")
+            with patch.object(sys, "_base_executable", str(self.root / "python-missing.exe"), create=True):
+                self.assertEqual(pick(), [sys.executable], "a missing base interpreter is never chosen")
+            with patch.object(sys, "_base_executable", str(other), create=True):
+                self.assertEqual(pick(), [sys.executable], "a file not named python* is never chosen")
+        with patch.object(sys, "prefix", "same"), patch.object(sys, "base_prefix", "same"), \
+                patch.object(sys, "_base_executable", str(base), create=True):
+            self.assertEqual(pick(), [sys.executable], "outside a venv the running interpreter is used")
+        # Starting: an interpreter that cannot be launched falls back to the next, and the real worker answers.
+        commands = [windows_recycle._worker_command(str(self.root / "python-missing.exe")),
+                    windows_recycle._worker_command(sys.executable)]
+        result, timed_out = windows_recycle._run_item(str(self.root / "missing"), self.item.lstat(), 60, commands)
+        self.assertFalse(timed_out)
+        self.assertIsInstance(result, str)
+        self.assertTrue(result, "the fallback interpreter's worker should report the missing item")
+        self.assertNotIn("could not run", result)
+
+    def test_the_worker_skips_site(self):
+        command = windows_recycle._worker_command()
+        self.assertIn("-S", command, "site (and every .pth file in site-packages) must not run in the worker")
+        self.assertIn("-I", command)
+
+    def test_the_worker_output_files_never_outlive_the_item(self):
+        folder = self.root / "tmp"
+        folder.mkdir()
+        quick = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"]
+        with patch.object(tempfile, "tempdir", str(folder)):
+            windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick)
+            self.assertEqual(os.listdir(folder), [], "after a normal run")
+            windows_recycle._run_item(str(self.item), self.item.lstat(), 1.0, sleeper)
+            self.assertEqual(os.listdir(folder), [], "after a timeout")
+            with patch.object(windows_recycle, "_deliver", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    windows_recycle._run_item(str(self.item), self.item.lstat(), 30, sleeper)
+            self.assertEqual(os.listdir(folder), [], "after an interrupted caller")
+            with patch.object(windows_recycle.os, "getcwd", return_value=str(folder)):
+                with self.assertRaisesRegex(OSError, "working directory"):
+                    windows_recycle._ProcessTree(quick)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_a_large_request_to_a_worker_that_never_reads_still_times_out(self):
+        trees = []
+        real = windows_recycle._ProcessTree.__init__
+
+        def record(tree, command):
+            real(tree, command)
+            trees.append(tree)
+
+        sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"]
+        huge = str(self.root / ("\u00e9" * 200)) * 300  # far past a pipe buffer once JSON-escaped
+        started = time.monotonic()
+        with patch.object(windows_recycle._ProcessTree, "__init__", record):
+            result, timed_out = windows_recycle._run_item(huge, self.item.lstat(), 2.0, sleeper)
+        # The margin covers the kill and the read-only Bin lookup; a blocked write held this for 30 s.
+        self.assertLess(time.monotonic() - started, 2.0 + 15.0, "writing the request blocked past the timeout")
+        self.assertTrue(timed_out)
+        self.assertIn("recycle timed out", result)
+        self.addCleanup(_stop_if_alive, trees[0].proc.pid)
+        self.assertTrue(_gone_soon(trees[0].proc.pid), "the worker survived its timeout")
+
+    @unittest.skipUnless(os.name == "nt", "trailing dots and spaces are stripped only by Windows")
+    def test_a_folder_ending_in_a_dot_in_the_middle_of_the_path_is_left_in_place(self):
+        prefix = "\\\\?\\" + os.path.realpath(str(self.root))
+        plain = self.root / "a"
+        plain.mkdir()
+        (plain / "file").write_bytes(b"the plain folder's file")
+        for folder in ("a.", "a "):
+            exact = prefix + "\\" + folder
+            os.mkdir(exact)  # only a \\?\ path can create these names
+            with open(exact + "\\file", "wb") as made:
+                made.write(b"the odd folder's file")
+            self.addCleanup(os.rmdir, exact)  # cleanups run last-in first-out: the file goes first
+            self.addCleanup(os.remove, exact + "\\file")
+            for spelled in (str(self.root) + "\\" + folder + "\\file", exact + "\\file"):
+                result = windows_recycle.recycle([spelled])
+                self.assertTrue(result[spelled].startswith("left in place"), result)
+                self.assertTrue(os.path.exists(exact + "\\file"), "the odd folder's file went")
+                self.assertEqual((plain / "file").read_bytes(), b"the plain folder's file", "the wrong file went")
+
+    def test_the_bin_lookup_finds_dotfiles_and_extensionless_payloads(self):
+        owner = self.root / "fake-bin" / "S-1-5-21-fixture"
+        owner.mkdir(parents=True)
+        root = str(self.root / "fake-bin")
+        decoy = owner / "$RDECOY.txt"
+        decoy.write_bytes(b"another recycled item")
+        (owner / "$IDECOY.txt").write_bytes(_bin_info_v2("C:\\elsewhere\\decoy.txt"))
+        # A dotfile (splitext sees no extension, the $R name keeps ".gitignore") and a dotted folder whose $R
+        # name kept no extension: neither may be skipped.
+        for name, payload_name in ((".gitignore", "$RX1.gitignore"), ("folder.v2", "$RX2")):
+            item = self.root / name
+            if name == "folder.v2":
+                item.mkdir()
+            else:
+                item.write_bytes(b"fixture")
+            prior = item.lstat()
+            expected = windows_recycle._record_spelling(item)
+            payload = owner / payload_name
+            os.rename(item, payload)  # a rename keeps the identity, as RecycleItem's does
+            (owner / ("$I" + payload_name[2:])).write_bytes(_bin_info_v2(expected))
+            self.assertEqual(windows_recycle._find_in_bin(str(item), prior, root, expected), payload, name)
+
+    def test_a_command_may_start_with_a_path_object(self):
+        quick = [Path(sys.executable), "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        self.assertEqual(windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick), (None, False))
+
+    def test_the_request_is_written_in_full_even_in_pieces(self):
+        class Trickle:
+            def __init__(self):
+                self.data, self.closed = b"", False
+
+            def write(self, chunk):
+                piece = bytes(chunk[:7])  # an unbuffered pipe may take only part of a write
+                self.data += piece
+                return len(piece)
+
+            def close(self):
+                self.closed = True
+
+        stdin = Trickle()
+        tree = type("Tree", (), {})()
+        tree.proc = type("Proc", (), {"stdin": stdin})()
+        request = b'{"path": "' + b"x" * 500 + b'"}'
+        self.assertTrue(windows_recycle._deliver(tree, request, time.monotonic() + 10))
+        self.assertEqual(stdin.data, request)
+        self.assertTrue(stdin.closed)
+
+    def test_a_caller_running_in_its_configured_temp_directory_is_not_refused(self):
+        folder = self.root / "tmp"
+        folder.mkdir()
+        quick = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        with patch.object(tempfile, "tempdir", str(folder)), \
+                patch.object(windows_recycle.os, "getcwd", return_value=str(folder)), \
+                patch.dict(os.environ, {"TEMP": str(folder), "TMP": str(folder), "TMPDIR": str(folder)}):
+            self.assertEqual(windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick), (None, False))
+        self.assertEqual(os.listdir(folder), [])
+
+    @unittest.skipUnless(os.name == "nt", "trailing dots and spaces are stripped only by Windows")
+    def test_a_name_ending_in_a_dot_or_space_is_left_in_place(self):
+        prefix = "\\\\?\\" + os.path.realpath(str(self.root))
+        sibling = self.root / "name"
+        sibling.write_bytes(b"the sibling")
+        for leaf in ("name.", "name "):
+            exact = prefix + "\\" + leaf
+            with open(exact, "wb") as made:  # only a \\?\ path can create these names
+                made.write(b"the odd name")
+            self.addCleanup(os.remove, exact)  # runs before the folder cleanup, which cannot spell it
+            for spelled in (str(self.root) + "\\" + leaf, exact):
+                result = windows_recycle.recycle([spelled])
+                self.assertTrue(result[spelled].startswith("left in place"), result)
+                self.assertTrue(os.path.exists(exact), "the odd-named item went")
+                self.assertEqual(sibling.read_bytes(), b"the sibling", "its sibling went instead")
 
     @unittest.skipUnless(os.name == "nt", "taskkill belongs to Windows")
     def test_taskkill_is_named_by_its_full_system_path(self):
@@ -267,22 +436,90 @@ class RecycleTimeoutTests(unittest.TestCase):
         self.assertEqual(Path(command[0]).name.casefold(), "taskkill.exe")
         self.assertEqual(Path(command[0]).parent.name.casefold(), "system32")
         self.assertEqual(command[1:], ["/T", "/F", "/PID", "1234"])
+        environment = {k: v for k, v in os.environ.items() if k.casefold() not in ("systemroot", "windir")}
+        with patch.dict(os.environ, environment, clear=True):
+            fallback = windows_recycle._taskkill_command(1234)
+        self.assertEqual(fallback[0].casefold(), command[0].casefold(),
+                         "no SystemRoot/windir: the system directory comes from Windows")
+        self.assertEqual(fallback[1:], command[1:])
+
+    @unittest.skipUnless(os.name == "nt", "the job object belongs to Windows")
+    def test_a_failed_kill_without_a_job_never_blocks_the_caller(self):
+        stuck = subprocess.TimeoutExpired("taskkill", 10)
+        started = time.monotonic()
+        with patch.object(windows_recycle._ProcessTree, "_job_for", return_value=None), \
+                patch.object(windows_recycle.subprocess, "run", side_effect=stuck):
+            result = windows_recycle.recycle([self.item], timeout=1.0, _command=self.hang)
+        elapsed = time.monotonic() - started
+        self._pids()  # nobody could kill this worker: cleanup does
+        self.assertLess(elapsed, 15.0, "closing the worker's output waited on a worker nobody could kill")
+        self.assertIn("the worker may still be running", result[str(self.item)])
+        self.assertEqual(self.item.read_bytes(), b"scratch fixture")
+
+    def test_an_empty_error_is_never_reported_as_success(self):
+        self.assertEqual(windows_recycle._describe(OSError()), "OSError")
+        empty = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": \"\"}')"]
+        result, _ = windows_recycle._run_item(str(self.item), self.item.lstat(), 30, empty)
+        self.assertIsInstance(result, str)
+        self.assertTrue(result, "an empty error string reads as success to every caller")
+
+    def test_bin_records_are_read_in_both_versions_and_refused_when_malformed(self):
+        original = "C:\\Users\\fixture\\file.txt"
+        v1 = (1).to_bytes(8, "little") + bytes(16) + (original + chr(0)).encode("utf-16-le").ljust(520, b"\0")
+        cases = {"v2": (_bin_info_v2(original), original), "v1": (v1, original),
+                 "truncated v2": (_bin_info_v2(original)[:40], None), "garbage": (b"\xff" * 64, None),
+                 "too short": (b"\x02\x00", None), "zero length": ((2).to_bytes(8, "little") + bytes(20), None), "short v1": (v1[:300], None)}
+        for name, (data, expected) in cases.items():
+            record = self.root / f"$I{name.replace(' ', '-')}.txt"
+            record.write_bytes(data)
+            self.assertEqual(windows_recycle._bin_record(record), expected, name)
+
+    @unittest.skipUnless(os.name == "nt", "8.3 names and \\\\?\\ paths belong to Windows")
+    def test_the_record_spelling_is_the_long_path_without_a_device_prefix(self):
+        long_leaf = self.root / "a long file name for the bin.txt"
+        long_leaf.write_bytes(b"fixture")
+        spelled = windows_recycle._record_spelling(long_leaf)
+        self.assertEqual(spelled.casefold(), os.path.realpath(long_leaf).casefold())
+        self.assertFalse(spelled.startswith("\\\\?\\"))
+        self.assertEqual(windows_recycle._record_spelling("\\\\?\\" + os.path.realpath(long_leaf)).casefold(),
+                         spelled.casefold())
+        short = _short_name(long_leaf)
+        if short is not None and short.name.casefold() != long_leaf.name.casefold():  # 8.3 names enabled here
+            self.assertEqual(windows_recycle._record_spelling(short).casefold(), spelled.casefold())
+        self.assertTrue(windows_recycle._same_record(spelled.upper(), spelled.lower()))
+
+    @unittest.skipUnless(os.name == "nt", "the Shell move belongs to Windows")
+    def test_a_normal_recycle_requires_its_bin_record(self):
+        payload = self.root / "$RFIXTURE.txt"
+        record = self.root / "$IFIXTURE.txt"
+        shell = Mock()
+        shell.recycle_item.side_effect = lambda path, _bin: payload
+        expected = windows_recycle._record_spelling(self.item)
+        with patch.object(windows_recycle, "_confirmed_move"):
+            with self.assertRaisesRegex(OSError, "record is missing or names another path"):
+                windows_recycle._recycle_one(shell, self.item, object())
+            record.write_bytes(_bin_info_v2(os.path.join(os.path.dirname(expected), "another.txt")))
+            with self.assertRaisesRegex(OSError, "record is missing or names another path"):
+                windows_recycle._recycle_one(shell, self.item, object())
+            record.write_bytes(_bin_info_v2(expected.upper()))
+            windows_recycle._recycle_one(shell, self.item, object())  # names the item: accepted
 
     def test_a_bin_payload_counts_only_with_its_record_naming_the_item(self):
         prior = self.item.lstat()
-        original = os.path.join(os.path.realpath(str(self.root)), self.item.name)
+        expected = windows_recycle._record_spelling(self.item)  # taken while the item exists, as recycle() does
         owner = self.root / "fake-bin" / "S-1-5-21-fixture"
         owner.mkdir(parents=True)
         payload = owner / "$RFIXTURE.txt"
         os.rename(self.item, payload)  # a rename keeps the identity, as RecycleItem's does
         root = str(self.root / "fake-bin")
-        self.assertIsNone(windows_recycle._find_in_bin(str(self.item), prior, root), "a payload without $I")
+        find = windows_recycle._find_in_bin
+        self.assertIsNone(find(str(self.item), prior, root, expected), "a payload without $I")
         record = owner / "$IFIXTURE.txt"
-        record.write_bytes(_bin_info_v2(os.path.join(os.path.realpath(str(self.root)), "another.txt")))
-        self.assertIsNone(windows_recycle._find_in_bin(str(self.item), prior, root), "a $I naming another path")
-        record.write_bytes(_bin_info_v2(original))
-        self.assertEqual(windows_recycle._find_in_bin(str(self.item), prior, root), payload)
-        self.assertIsNone(windows_recycle._find_in_bin(str(self.item), (self.root / "fake-bin").lstat(), root),
+        record.write_bytes(_bin_info_v2(os.path.join(os.path.dirname(expected), "another.txt")))
+        self.assertIsNone(find(str(self.item), prior, root, expected), "a $I naming another path")
+        record.write_bytes(_bin_info_v2(os.path.join(os.path.realpath(str(self.root)), self.item.name)))
+        self.assertEqual(find(str(self.item), prior, root, expected), payload)
+        self.assertIsNone(find(str(self.item), (self.root / "fake-bin").lstat(), root, expected),
                           "a payload with another identity")
 
     def test_a_gone_source_is_recycled_only_when_the_bin_holds_the_same_item(self):
@@ -304,6 +541,7 @@ class RecycleTimeoutTests(unittest.TestCase):
         result, timed_out = windows_recycle._run_item(str(self.item), self.item.lstat(), 30, broken)
         self.assertFalse(timed_out)
         self.assertTrue(result.startswith("left in place, possibly partly recycled: recycle worker failed"), result)
+        self.assertIn("boom", result)
         self.assertEqual(self.item.read_bytes(), b"scratch fixture")
 
     @unittest.skipUnless(os.name == "nt", "console window flags exist only on Windows")
@@ -325,13 +563,15 @@ class RecycleTimeoutTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "a real Recycle Bin exists only on Windows")
     def test_real_recycle_is_verified_and_found_in_the_bin_by_identity(self):
         prior = self.item.lstat()
+        expected = windows_recycle._record_spelling(self.item)
         other = self.root / "other.txt"
         other.write_bytes(b"other fixture")
-        result = windows_recycle.recycle([self.item])
+        result = windows_recycle.recycle([self.item])  # the worker also checks the $I record on this path
         self.assertEqual(result, {str(self.item): None})
         self.assertFalse(os.path.lexists(self.item))
-        self.assertIsNotNone(windows_recycle._find_in_bin(str(self.item), prior))
-        self.assertIsNone(windows_recycle._find_in_bin(str(self.item), other.lstat()), "matched another item")
+        self.assertIsNotNone(windows_recycle._find_in_bin(str(self.item), prior, expected=expected))
+        self.assertIsNone(windows_recycle._find_in_bin(str(self.item), other.lstat(), expected=expected),
+                          "matched another item")
         self.assertIsNone(windows_recycle._find_in_bin(str(other), prior), "matched a record of another path")
 
 
@@ -354,7 +594,8 @@ class WindowsRecycleTests(unittest.TestCase):
         self.assertIsNone(result[str(folder)])
         self.assertFalse(self.original.exists())
         self.assertFalse(folder.exists())
-        self.assertTrue(result[str(missing)])
+        self.assertIsNotNone(result[str(missing)])
+        self.assertTrue(result[str(missing)], "a missing item must report a non-empty error")
 
     def test_rejected_volume_does_not_call_the_move(self):
         shell = Mock()
