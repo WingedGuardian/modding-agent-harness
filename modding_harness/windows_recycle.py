@@ -211,12 +211,34 @@ DEFAULT_ITEM_TIMEOUT = 120.0
 MAX_CONSECUTIVE_TIMEOUTS = 3
 _CREATE_NO_WINDOW = 0x08000000  # never DETACHED_PROCESS (0x8), which gives a console child its own window
 _KILL_GRACE = 10.0
+# A closed job handle kills what is left in it, so a caller interrupted or killed mid-recycle (Ctrl-C, the machine
+# guard, a crash) never orphans a hung worker; an unhandled native exception ends the process instead of holding
+# it (and a Windows Error Reporting dialog) until the timeout.
+_JOB_LIMITS = 0x2000 | 0x400  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+_QUIET_ERRORS = 0x0001 | 0x0002  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
 
 
 def _worker_command():
     # This file run as a script in isolated mode: it imports only the stdlib, and -I keeps the script's own
     # directory (the rest of the package) off sys.path.
     return [sys.executable, "-I", "-B", os.path.abspath(__file__), "--recycle-worker"]
+
+
+def _taskkill_command(pid):
+    # The System32 binary by full path: a bare "taskkill" is resolved through the search order, cwd first.
+    system_root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    return [os.path.join(system_root, "System32", "taskkill.exe"), "/T", "/F", "/PID", str(pid)]
+
+
+class _BasicLimits(c.Structure):
+    _fields_ = [("per_process_user_time", c.c_int64), ("per_job_user_time", c.c_int64), ("flags", _DWORD),
+                ("min_working_set", c.c_size_t), ("max_working_set", c.c_size_t), ("active_processes", _DWORD),
+                ("affinity", c.c_size_t), ("priority_class", _DWORD), ("scheduling_class", _DWORD)]
+
+
+class _ExtendedLimits(c.Structure):
+    _fields_ = [("basic", _BasicLimits), ("io", c.c_uint64 * 6), ("process_memory", c.c_size_t),
+                ("job_memory", c.c_size_t), ("peak_process_memory", c.c_size_t), ("peak_job_memory", c.c_size_t)]
 
 
 class _ProcessTree:
@@ -231,27 +253,27 @@ class _ProcessTree:
         self.job = None
         self.proc = subprocess.Popen(command, **options)
         if os.name == "nt":
-            self.job = self._job_for(self.proc.pid)
+            self.job = self._job_for(self.proc)
 
     @staticmethod
-    def _job_for(pid):
+    def _job_for(proc):
         # The worker blocks on stdin before doing anything, so assigning it here, before the request is
-        # written, puts every process it later starts into the same job.
+        # written, puts every process it later starts into the same job. Popen's own process handle is used,
+        # so no pid lookup can name a different process.
         kernel = c.WinDLL("kernel32")
         create = _api(kernel, "CreateJobObjectW", _PTR, _PTR, c.c_wchar_p)
-        open_process = _api(kernel, "OpenProcess", _PTR, _DWORD, c.c_int, _DWORD)
+        limit = _api(kernel, "SetInformationJobObject", c.c_int, _PTR, c.c_int, _PTR, _DWORD)
         assign = _api(kernel, "AssignProcessToJobObject", c.c_int, _PTR, _PTR)
         close = _api(kernel, "CloseHandle", c.c_int, _PTR)
         job = create(None, None)
         if not job:
             return None
-        process = open_process(0x0001 | 0x0100, 0, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
-        try:
-            if process and assign(job, process):
-                return job
-        finally:
-            if process:
-                close(process)
+        limits = _ExtendedLimits()
+        limits.basic.flags = _JOB_LIMITS
+        handle = getattr(proc, "_handle", None)
+        if handle is not None and limit(job, 9, c.byref(limits), c.sizeof(limits)) \
+                and assign(job, int(handle)):  # 9 = JobObjectExtendedLimitInformation
+            return job
         close(job)
         return None
 
@@ -260,7 +282,7 @@ class _ProcessTree:
             terminate = _api(c.WinDLL("kernel32"), "TerminateJobObject", c.c_int, _PTR, c.c_uint)
             if not (self.job and terminate(self.job, 1)):
                 # No job: taskkill on this child's pid only, its tree included, hidden like the child.
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
+                subprocess.run(_taskkill_command(self.proc.pid),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=_CREATE_NO_WINDOW, timeout=_KILL_GRACE, check=False)
         else:
@@ -275,24 +297,63 @@ class _ProcessTree:
             self.proc.wait(timeout=_KILL_GRACE)
 
     def close(self):
+        # The job first: closing it kills anything left in it, which ends a reader thread still blocked on the
+        # worker's pipes; closing those pipes first would wait for a stalled worker that nobody killed.
+        if self.job:
+            _api(c.WinDLL("kernel32"), "CloseHandle", c.c_int, _PTR)(self.job)
+            self.job = None
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             try:
                 stream.close()
             except OSError:
                 pass
-        if self.job:
-            _api(c.WinDLL("kernel32"), "CloseHandle", c.c_int, _PTR)(self.job)
-            self.job = None
 
 
-def _find_in_bin(path, prior):
-    """Return the Recycle Bin entry that is the same filesystem item as ``prior``, or None. Read-only."""
-    if os.name != "nt" or not prior.st_ino:
-        return None
+def _bin_record(info_path):
+    """Return the original path a Recycle Bin ``$I`` file records, or None if it cannot be read."""
     try:
-        owners = list(os.scandir(os.path.join(Path(os.path.abspath(path)).anchor, "$Recycle.Bin")))
+        data = Path(info_path).read_bytes()
     except OSError:
         return None
+    if len(data) < 24:
+        return None
+    version = int.from_bytes(data[:8], "little")
+    if version == 1:  # Vista to 8.1: a fixed 260-character field
+        raw = data[24:24 + 520]
+    elif version == 2 and len(data) >= 28:  # Windows 10 and later: a length-prefixed name
+        raw = data[28:28 + 2 * int.from_bytes(data[24:28], "little")]
+    else:
+        return None
+    return raw.decode("utf-16-le", "replace").split(chr(0), 1)[0] or None
+
+
+def _expected_record(path):
+    """The original path the Bin should record for ``path``, its folder spelled in full (the item is gone)."""
+    path = Path(os.path.abspath(path))
+    try:
+        folder = _long_path(path.parent)
+    except (OSError, AttributeError):
+        folder = str(path.parent)
+    return os.path.normcase(os.path.join(folder, path.name))
+
+
+def _find_in_bin(path, prior, root=None):
+    """Return the Recycle Bin entry that is the same filesystem item as ``prior``, or None. Read-only.
+
+    A match needs the ``$R`` payload with that identity AND its ``$I`` record naming ``path``: without the
+    record the Bin can neither show nor restore the item, so it is not reported recycled.
+    """
+    if root is None:
+        if os.name != "nt":
+            return None
+        root = os.path.join(Path(os.path.abspath(path)).anchor, "$Recycle.Bin")
+    if not prior.st_ino:
+        return None
+    try:
+        owners = list(os.scandir(root))
+    except OSError:
+        return None
+    expected = None
     for owner in owners:
         try:
             entries = list(os.scandir(owner.path))
@@ -305,7 +366,12 @@ def _find_in_bin(path, prior):
                 info = os.lstat(entry.path)
             except OSError:
                 continue
-            if (info.st_dev, info.st_ino) == (prior.st_dev, prior.st_ino):
+            if (info.st_dev, info.st_ino) != (prior.st_dev, prior.st_ino):
+                continue
+            recorded = _bin_record(os.path.join(owner.path, "$I" + entry.name[2:]))
+            if expected is None:
+                expected = _expected_record(path)
+            if recorded is not None and os.path.normcase(recorded) == expected:
                 return Path(entry.path)
     return None
 
@@ -313,10 +379,20 @@ def _find_in_bin(path, prior):
 def _adjudicate(path, prior, why):
     """Decide an item's outcome from the filesystem alone, when its worker could not report it."""
     if os.path.lexists(path):
-        return f"left in place: {why}"
+        # The Shell may fall back to recycling a folder child by child, so a stop part-way can leave some in the Bin.
+        return f"left in place, possibly partly recycled: {why}; check the Recycle Bin"
     if _find_in_bin(path, prior) is not None:
         return None
     return f"unknown: {why}; check the Recycle Bin"
+
+
+def _stop(tree):
+    """Kill the worker's tree; return '' or why it may still be running. Never raises."""
+    try:
+        tree.kill_tree()
+        return ""
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"; the worker may still be running ({type(exc).__name__}: {exc})"
 
 
 def _run_item(path, prior, timeout, command):
@@ -327,12 +403,13 @@ def _run_item(path, prior, timeout, command):
         try:
             out, err = tree.proc.communicate(request, timeout=timeout)
         except subprocess.TimeoutExpired:
-            tree.kill_tree()
-            try:
-                tree.proc.communicate(timeout=_KILL_GRACE)  # reap communicate's reader threads
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
-            return _adjudicate(path, prior, "recycle timed out"), True
+            still = _stop(tree)
+            if not still:
+                try:
+                    tree.proc.communicate(timeout=_KILL_GRACE)  # reap communicate's reader threads
+                except (subprocess.TimeoutExpired, OSError, ValueError):
+                    pass
+            return _adjudicate(path, prior, "recycle timed out" + still), True
         try:
             reply = json.loads(out.decode("utf-8"))
             if not isinstance(reply, dict) or "error" not in reply:
@@ -343,6 +420,8 @@ def _run_item(path, prior, timeout, command):
             return _adjudicate(path, prior, why), False
         return reply["error"], False
     finally:
+        if tree.proc.poll() is None:  # interrupted (Ctrl-C, an exception): never leave a live worker behind
+            _stop(tree)
         tree.close()
 
 
@@ -387,7 +466,14 @@ def _recycle_in_this_process(path):
         _recycle_one(shell, path, shell.destination(stack))
 
 
+def _quiet_errors():
+    """No Windows Error Reporting or critical-error dialog from this worker or anything it starts."""
+    if os.name == "nt":
+        _api(c.WinDLL("kernel32"), "SetErrorMode", c.c_uint, c.c_uint)(_QUIET_ERRORS)
+
+
 def _worker_main():
+    _quiet_errors()
     try:
         path = json.loads(sys.stdin.buffer.read().decode("utf-8"))["path"]
         _recycle_in_this_process(path)
