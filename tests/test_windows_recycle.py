@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -190,8 +191,9 @@ class RecycleTimeoutTests(unittest.TestCase):
             item.write_bytes(b"batch fixture")
         stuck = subprocess.TimeoutExpired("taskkill", 10)
         started = time.monotonic()
-        with patch.object(windows_recycle._ProcessTree, "kill_tree", side_effect=stuck):
+        with patch.object(windows_recycle._ProcessTree, "kill_tree", side_effect=stuck) as kill:
             result = windows_recycle.recycle(items, timeout=1.0, _command=self.hang)
+        self.assertEqual(kill.call_count, windows_recycle.MAX_CONSECUTIVE_TIMEOUTS, "one kill attempt per item")
         # A worker nobody could kill must not hold the caller past its own timeout either.
         self.assertLess(time.monotonic() - started, windows_recycle.MAX_CONSECUTIVE_TIMEOUTS * 1.0 + 15.0)
         for item in items[:-1]:
@@ -211,7 +213,7 @@ class RecycleTimeoutTests(unittest.TestCase):
         # This worker ignores stdin: one that waits for its request would exit on its own once its pipe closed.
         sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"]
         with patch.object(windows_recycle._ProcessTree, "__init__", record), \
-                patch.object(windows_recycle.subprocess.Popen, "communicate", side_effect=KeyboardInterrupt):
+                patch.object(windows_recycle, "_deliver", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 windows_recycle._run_item(str(self.item), self.item.lstat(), 30, sleeper)
         self.addCleanup(_stop_if_alive, trees[0].proc.pid)
@@ -266,9 +268,90 @@ class RecycleTimeoutTests(unittest.TestCase):
         self.assertEqual(reply["error_mode"] & 0x3, 0x3, "the worker did not set its error mode")
         self.assertTrue(reply["error"], "a failed recycle must report a non-empty error")
 
-    def test_the_worker_runs_on_the_base_interpreter(self):
-        with patch.object(sys, "_base_executable", "BASE-INTERPRETER", create=True):
-            self.assertEqual(windows_recycle._worker_command()[0], "BASE-INTERPRETER")
+    def test_the_worker_interpreter_is_picked_and_falls_back(self):
+        base = self.root / "python-base.exe"
+        base.write_bytes(b"")  # only has to exist: picking never runs it
+        other = self.root / "not-an-interpreter.exe"
+        other.write_bytes(b"")
+        pick = windows_recycle._interpreters
+        with patch.object(sys, "prefix", "venv"), patch.object(sys, "base_prefix", "base"):
+            with patch.object(sys, "_base_executable", str(base), create=True):
+                self.assertEqual(pick(), [str(base), sys.executable], "a venv starts its base interpreter first")
+            with patch.object(sys, "_base_executable", str(self.root / "python-missing.exe"), create=True):
+                self.assertEqual(pick(), [sys.executable], "a missing base interpreter is never chosen")
+            with patch.object(sys, "_base_executable", str(other), create=True):
+                self.assertEqual(pick(), [sys.executable], "a file not named python* is never chosen")
+        with patch.object(sys, "prefix", "same"), patch.object(sys, "base_prefix", "same"), \
+                patch.object(sys, "_base_executable", str(base), create=True):
+            self.assertEqual(pick(), [sys.executable], "outside a venv the running interpreter is used")
+        # Starting: an interpreter that cannot be launched falls back to the next, and the real worker answers.
+        commands = [windows_recycle._worker_command(str(self.root / "python-missing.exe")),
+                    windows_recycle._worker_command(sys.executable)]
+        result, timed_out = windows_recycle._run_item(str(self.root / "missing"), self.item.lstat(), 60, commands)
+        self.assertFalse(timed_out)
+        self.assertIsInstance(result, str)
+        self.assertTrue(result, "the fallback interpreter's worker should report the missing item")
+        self.assertNotIn("could not run", result)
+
+    def test_the_worker_skips_site(self):
+        command = windows_recycle._worker_command()
+        self.assertIn("-S", command, "site (and every .pth file in site-packages) must not run in the worker")
+        self.assertIn("-I", command)
+
+    def test_the_worker_output_files_never_outlive_the_item(self):
+        folder = self.root / "tmp"
+        folder.mkdir()
+        quick = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"]
+        with patch.object(tempfile, "tempdir", str(folder)):
+            windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick)
+            self.assertEqual(os.listdir(folder), [], "after a normal run")
+            windows_recycle._run_item(str(self.item), self.item.lstat(), 1.0, sleeper)
+            self.assertEqual(os.listdir(folder), [], "after a timeout")
+            with patch.object(windows_recycle, "_deliver", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    windows_recycle._run_item(str(self.item), self.item.lstat(), 30, sleeper)
+            self.assertEqual(os.listdir(folder), [], "after an interrupted caller")
+            with patch.object(windows_recycle.os, "getcwd", return_value=str(folder)):
+                with self.assertRaisesRegex(OSError, "working directory"):
+                    windows_recycle._ProcessTree(quick)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_a_large_request_to_a_worker_that_never_reads_still_times_out(self):
+        trees = []
+        real = windows_recycle._ProcessTree.__init__
+
+        def record(tree, command):
+            real(tree, command)
+            trees.append(tree)
+
+        sleeper = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"]
+        huge = str(self.root / ("\u00e9" * 200)) * 300  # far past a pipe buffer once JSON-escaped
+        started = time.monotonic()
+        with patch.object(windows_recycle._ProcessTree, "__init__", record):
+            result, timed_out = windows_recycle._run_item(huge, self.item.lstat(), 2.0, sleeper)
+        # The margin covers the kill and the read-only Bin lookup; a blocked write held this for 30 s.
+        self.assertLess(time.monotonic() - started, 2.0 + 15.0, "writing the request blocked past the timeout")
+        self.assertTrue(timed_out)
+        self.assertIn("recycle timed out", result)
+        self.addCleanup(_stop_if_alive, trees[0].proc.pid)
+        self.assertTrue(_gone_soon(trees[0].proc.pid), "the worker survived its timeout")
+
+    @unittest.skipUnless(os.name == "nt", "trailing dots and spaces are stripped only by Windows")
+    def test_a_name_ending_in_a_dot_or_space_is_left_in_place(self):
+        prefix = "\\\\?\\" + os.path.realpath(str(self.root))
+        sibling = self.root / "name"
+        sibling.write_bytes(b"the sibling")
+        for leaf in ("name.", "name "):
+            exact = prefix + "\\" + leaf
+            with open(exact, "wb") as made:  # only a \\?\ path can create these names
+                made.write(b"the odd name")
+            self.addCleanup(os.remove, exact)  # runs before the folder cleanup, which cannot spell it
+            for spelled in (str(self.root) + "\\" + leaf, exact):
+                result = windows_recycle.recycle([spelled])
+                self.assertTrue(result[spelled].startswith("left in place"), result)
+                self.assertTrue(os.path.exists(exact), "the odd-named item went")
+                self.assertEqual(sibling.read_bytes(), b"the sibling", "its sibling went instead")
 
     @unittest.skipUnless(os.name == "nt", "taskkill belongs to Windows")
     def test_taskkill_is_named_by_its_full_system_path(self):
@@ -309,7 +392,7 @@ class RecycleTimeoutTests(unittest.TestCase):
         v1 = (1).to_bytes(8, "little") + bytes(16) + (original + chr(0)).encode("utf-16-le").ljust(520, b"\0")
         cases = {"v2": (_bin_info_v2(original), original), "v1": (v1, original),
                  "truncated v2": (_bin_info_v2(original)[:40], None), "garbage": (b"\xff" * 64, None),
-                 "too short": (b"\x02\x00", None), "zero length": ((2).to_bytes(8, "little") + bytes(20), None)}
+                 "too short": (b"\x02\x00", None), "zero length": ((2).to_bytes(8, "little") + bytes(20), None), "short v1": (v1[:300], None)}
         for name, (data, expected) in cases.items():
             record = self.root / f"$I{name.replace(' ', '-')}.txt"
             record.write_bytes(data)

@@ -14,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import UUID
@@ -221,6 +223,8 @@ def _bin_record(info_path):
         return None
     version = int.from_bytes(data[:8], "little")
     if version == 1:  # Vista to 8.1: a fixed 260-character field
+        if len(data) < 24 + 520:  # truncated
+            return None
         raw = data[24:24 + 520]
     elif version == 2 and len(data) >= 28:  # Windows 10 and later: a length-prefixed name
         length = int.from_bytes(data[24:28], "little")
@@ -276,12 +280,25 @@ _JOB_LIMITS = 0x2000 | 0x400  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_
 _QUIET_ERRORS = 0x0001 | 0x0002  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
 
 
-def _worker_command():
-    # This file run as a script in isolated mode: it imports only the stdlib, and -I keeps the script's own
-    # directory (the rest of the package) off sys.path. The base interpreter, not a venv's redirector python.exe:
-    # the redirector would be one more process between us and the worker.
-    interpreter = getattr(sys, "_base_executable", None) or sys.executable
-    return [interpreter, "-I", "-B", os.path.abspath(__file__), "--recycle-worker"]
+def _interpreters():
+    """Interpreters to start the worker with, in order: in a venv, its base interpreter first (a venv's
+    python.exe is a redirector, one more process between us and the worker), then sys.executable."""
+    base = getattr(sys, "_base_executable", None)
+    if (base and sys.prefix != sys.base_prefix and os.path.isfile(base)
+            and os.path.basename(base).casefold().startswith("python")
+            and os.path.normcase(os.path.abspath(base)) != os.path.normcase(os.path.abspath(sys.executable))):
+        return [base, sys.executable]
+    return [sys.executable]
+
+
+def _worker_command(interpreter=None):
+    # This file run as a script: it imports only the stdlib. -I keeps the script's own directory (the rest of
+    # the package) and the user site off sys.path; -S skips site, so no .pth file in site-packages runs in it.
+    return [interpreter or sys.executable, "-I", "-S", "-B", os.path.abspath(__file__), "--recycle-worker"]
+
+
+def _worker_commands():
+    return [_worker_command(interpreter) for interpreter in _interpreters()]
 
 
 def _system_directory():
@@ -320,9 +337,19 @@ class _ProcessTree:
 
     def __init__(self, command):
         self.job = None
-        self.out = tempfile.TemporaryFile()
-        self.err = tempfile.TemporaryFile()
-        options = {"stdin": subprocess.PIPE, "stdout": self.out, "stderr": self.err}
+        self.writer = None
+        self.stop_tried = False
+        folder = tempfile.gettempdir()
+        if os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(os.getcwd())):
+            raise OSError("the temporary directory is the working directory; worker output was not created there")
+        self.out = tempfile.TemporaryFile(dir=folder)
+        try:
+            self.err = tempfile.TemporaryFile(dir=folder)
+        except BaseException:
+            self.out.close()
+            raise
+        # Unbuffered stdin: no writer lock, so closing it never waits on a write blocked in the writer thread.
+        options = {"stdin": subprocess.PIPE, "stdout": self.out, "stderr": self.err, "bufsize": 0}
         if os.name == "nt":
             options["creationflags"] = _CREATE_NO_WINDOW
         else:
@@ -391,7 +418,12 @@ class _ProcessTree:
         if self.job:
             _api(c.WinDLL("kernel32"), "CloseHandle", c.c_int, _PTR)(self.job)
             self.job = None
-        for stream in (self.proc.stdin, self.out, self.err):  # a write end and two files: none can block
+        streams = [self.out, self.err]
+        if self.writer is not None:
+            self.writer.join(0.5)  # a killed worker breaks the pipe, which ends the write
+        if self.writer is None or not self.writer.is_alive():  # a still-blocked write keeps its handle
+            streams.insert(0, self.proc.stdin)
+        for stream in streams:
             try:
                 stream.close()
             except OSError:
@@ -413,6 +445,9 @@ def _find_in_bin(path, prior, root=None, expected=None):
         return None
     if expected is None:
         expected = _record_spelling(path)
+    # A $R name keeps the item's extension, so only those entries are worth an lstat (a full Bin can hold
+    # thousands). A wrong guess here can only make an item "unknown", never "recycled".
+    suffix = os.path.splitext(expected)[1].casefold()
     try:
         owners = list(os.scandir(root))
     except OSError:
@@ -423,7 +458,7 @@ def _find_in_bin(path, prior, root=None, expected=None):
         except OSError:
             continue
         for entry in entries:
-            if not entry.name.upper().startswith("$R"):
+            if not entry.name.upper().startswith("$R") or os.path.splitext(entry.name[2:])[1].casefold() != suffix:
                 continue
             try:
                 info = os.lstat(entry.path)
@@ -453,6 +488,7 @@ def _describe(exc):
 
 def _stop(tree):
     """Kill the worker's tree; return '' or why it may still be running. Never raises."""
+    tree.stop_tried = True
     try:
         tree.kill_tree()
         return ""
@@ -460,13 +496,44 @@ def _stop(tree):
         return f"; the worker may still be running ({type(exc).__name__}: {exc})"
 
 
-def _run_item(path, prior, timeout, command, expected=None):
+def _start(commands):
+    """Start the first command that can be launched; a missing or unlaunchable interpreter tries the next."""
+    commands = [commands] if commands and isinstance(commands[0], str) else list(commands)
+    for index, command in enumerate(commands):
+        try:
+            return _ProcessTree(command)
+        except (FileNotFoundError, PermissionError):
+            if index == len(commands) - 1:
+                raise
+    raise OSError("no worker command to start")
+
+
+def _deliver(tree, request, deadline):
+    """Write the request from a daemon thread, so a worker that never reads cannot block us past the deadline.
+    Return True once it is written (or the worker is gone), False if the write is still blocked."""
+    def write():
+        try:
+            tree.proc.stdin.write(request)
+            tree.proc.stdin.close()
+        except (OSError, ValueError):  # the worker exited or the pipe closed: its exit says the rest
+            pass
+
+    tree.writer = threading.Thread(target=write, name="recycle-request", daemon=True)
+    tree.writer.start()
+    tree.writer.join(max(0.0, deadline - time.monotonic()))
+    return not tree.writer.is_alive()
+
+
+def _run_item(path, prior, timeout, commands, expected=None):
     """Recycle one item in a hidden child; return (error or None, timed_out)."""
-    tree = _ProcessTree(command)
+    deadline = time.monotonic() + timeout
+    tree = _start(commands)
     try:
         request = json.dumps({"path": path}).encode("utf-8")
         try:
-            tree.proc.communicate(request, timeout=timeout)
+            if not _deliver(tree, request, deadline):
+                raise subprocess.TimeoutExpired(tree.proc.args, timeout)
+            tree.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             return _adjudicate(path, prior, "recycle timed out" + _stop(tree), expected), True
         out, err = tree.output()
@@ -483,9 +550,19 @@ def _run_item(path, prior, timeout, command, expected=None):
             error = f"recycle worker reported an unusable error ({error!r})"
         return error, False
     finally:
-        if tree.proc.poll() is None:  # interrupted (Ctrl-C, an exception): never leave a live worker behind
-            _stop(tree)
+        if tree.proc.poll() is None and not tree.stop_tried:  # interrupted (Ctrl-C, an exception): never
+            _stop(tree)                                        # leave a live worker behind; one attempt only
         tree.close()
+
+
+def _strips_to_another_name(path):
+    """True when the last component ends in '.' or ' ': Win32 path normalisation drops it, so the spelled item
+    and the one the Shell would act on can differ (``name.`` beside ``name``)."""
+    spelled = str(path)
+    if spelled.startswith("\\\\?\\"):
+        spelled = spelled[4:]
+    leaf = spelled.replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1]
+    return bool(leaf) and leaf[-1] in ". "
 
 
 def recycle(paths, timeout=DEFAULT_ITEM_TIMEOUT, *, _command=None):
@@ -503,11 +580,15 @@ def recycle(paths, timeout=DEFAULT_ITEM_TIMEOUT, *, _command=None):
             _Shell().check_policy()
     except (OSError, ValueError) as exc:
         return dict.fromkeys(paths, _describe(exc))
-    command = list(_command or _worker_command())
+    commands = [list(_command)] if _command else _worker_commands()
     results, streak = {}, 0
     for path in paths:
         if streak >= MAX_CONSECUTIVE_TIMEOUTS:
             results[path] = f"left in place: not attempted after {streak} consecutive recycle timeouts"
+            continue
+        if os.name == "nt" and _strips_to_another_name(path):
+            results[path] = ("left in place: its name ends in a dot or a space, which Windows strips, so the "
+                             "recycle could act on a different item")
             continue
         try:
             prior = os.lstat(os.path.abspath(path))
@@ -516,7 +597,7 @@ def recycle(paths, timeout=DEFAULT_ITEM_TIMEOUT, *, _command=None):
             continue
         expected = _record_spelling(path)  # now, while the item exists: afterwards no short name can be expanded
         try:
-            results[path], timed_out = _run_item(path, prior, timeout, command, expected)
+            results[path], timed_out = _run_item(path, prior, timeout, commands, expected)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             results[path] = _adjudicate(path, prior, f"recycle worker could not run ({_describe(exc)})", expected)
             timed_out = False
