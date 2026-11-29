@@ -1,10 +1,182 @@
+import ctypes
 import os
+import signal
+import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from modding_harness import windows_recycle
+
+# A fake worker that stalls like a hung RecycleItem: it starts a grandchild (hidden), records both pids, and
+# sleeps. It never touches the item.
+HANG_WORKER = r'''
+import os, subprocess, sys, time
+flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
+grandchild = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              **flags)
+with open(sys.argv[1], "w") as pids:
+    pids.write("%d %d" % (os.getpid(), grandchild.pid))
+time.sleep(120)
+'''
+
+
+def _alive(pid):
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+        handle = kernel.OpenProcess(0x00100000 | 0x1000, 0, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _stop_if_alive(pid):
+    """Cleanup for processes this test started, only if its own assertion did not already see them gone."""
+    if not _alive(pid):
+        return
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+        handle = kernel.OpenProcess(0x0001, 0, pid)
+        if handle:
+            kernel.TerminateProcess(handle, 1)
+            kernel.CloseHandle(handle)
+    else:
+        os.kill(pid, signal.SIGKILL)
+
+
+def _gone_soon(pid, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while _alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class RecycleTimeoutTests(unittest.TestCase):
+    """The worker is a hidden child with a deadline; a stall never hangs the caller and never deletes."""
+
+    def setUp(self):
+        folder = TemporaryDirectory(prefix="recycle-timeout-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.item = self.root / "file.txt"
+        self.item.write_bytes(b"scratch fixture")
+        self.pidfile = self.root / "pids.txt"
+        script = self.root / "hang_worker.py"
+        script.write_text(HANG_WORKER, encoding="utf-8")
+        self.hang = [sys.executable, "-I", "-B", str(script), str(self.pidfile)]
+
+    def _pids(self):
+        self.assertTrue(self.pidfile.exists(), "the fake worker never started")
+        pids = [int(part) for part in self.pidfile.read_text().split()]
+        for pid in pids:
+            self.addCleanup(_stop_if_alive, pid)
+        return pids
+
+    def test_hanging_worker_returns_within_timeout_and_its_process_tree_is_gone(self):
+        timeout = 2.0
+        hosts = windows_recycle._console_hosts() if os.name == "nt" else set()
+        started = time.monotonic()
+        result = windows_recycle.recycle([self.item], timeout=timeout, _command=self.hang)
+        elapsed = time.monotonic() - started
+        child, grandchild = self._pids()
+        self.assertLess(elapsed, timeout + 5.0)
+        self.assertEqual(result, {str(self.item): "left in place: recycle timed out"})
+        self.assertEqual(self.item.read_bytes(), b"scratch fixture")
+        self.assertTrue(_gone_soon(child), "the worker survived its timeout")
+        self.assertTrue(_gone_soon(grandchild), "the worker's child survived: the tree was not killed")
+        if os.name == "nt":  # a console-less caller owns the worker's hidden conhost.exe; it must go too
+            for host in windows_recycle._console_hosts() - hosts:
+                self.addCleanup(_stop_if_alive, host)
+                self.assertTrue(_gone_soon(host), "the worker's console host survived its timeout")
+
+    def test_timeout_never_deletes_a_file_or_a_directory(self):
+        folder = self.root / "directory"
+        folder.mkdir()
+        (folder / "nested.txt").write_bytes(b"nested fixture")
+        result = windows_recycle.recycle([folder], timeout=1.0, _command=self.hang)
+        self._pids()
+        self.assertTrue(result[str(folder)].startswith("left in place: recycle timed out"))
+        self.assertEqual((folder / "nested.txt").read_bytes(), b"nested fixture")
+        self.assertEqual(self.item.read_bytes(), b"scratch fixture")
+
+    def test_repeated_timeouts_stop_the_batch_and_leave_every_item(self):
+        items = [self.root / f"item{n}.txt" for n in range(windows_recycle.MAX_CONSECUTIVE_TIMEOUTS + 1)]
+        for item in items:
+            item.write_bytes(b"batch fixture")
+        started = time.monotonic()
+        result = windows_recycle.recycle(items, timeout=1.0, _command=self.hang)
+        self.assertLess(time.monotonic() - started, windows_recycle.MAX_CONSECUTIVE_TIMEOUTS * 1.0 + 10.0)
+        self._pids()
+        for item in items[:-1]:
+            self.assertEqual(result[str(item)], "left in place: recycle timed out")
+        self.assertIn("not attempted", result[str(items[-1])])
+        self.assertTrue(all(item.read_bytes() == b"batch fixture" for item in items))
+
+    def test_a_gone_source_is_recycled_only_when_the_bin_holds_the_same_item(self):
+        prior = self.item.lstat()
+        missing = self.root / "moved-away"
+        with patch.object(windows_recycle, "_find_in_bin", return_value=Path("C:/$Recycle.Bin/sid/$Rfixture")):
+            self.assertIsNone(windows_recycle._adjudicate(missing, prior, "recycle timed out"))
+        with patch.object(windows_recycle, "_find_in_bin", return_value=None):
+            self.assertEqual(windows_recycle._adjudicate(missing, prior, "recycle timed out"),
+                             "unknown: recycle timed out; check the Recycle Bin")
+        self.assertEqual(windows_recycle._adjudicate(self.item, prior, "recycle timed out"),
+                         "left in place: recycle timed out")
+
+    def test_worker_reply_is_passed_through_and_a_broken_worker_is_judged_from_disk(self):
+        reply = [sys.executable, "-I", "-B", "-c",
+                 "import sys; sys.stdin.read(); print('{\"error\": \"Windows rejected recycling\"}')"]
+        result, timed_out = windows_recycle._run_item(str(self.item), self.item.lstat(), 30, reply)
+        self.assertEqual((result, timed_out), ("Windows rejected recycling", False))
+        broken = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); sys.exit('boom')"]
+        result, timed_out = windows_recycle._run_item(str(self.item), self.item.lstat(), 30, broken)
+        self.assertFalse(timed_out)
+        self.assertTrue(result.startswith("left in place: recycle worker failed"), result)
+        self.assertEqual(self.item.read_bytes(), b"scratch fixture")
+
+    @unittest.skipUnless(os.name == "nt", "console window flags exist only on Windows")
+    def test_worker_is_started_hidden_and_never_detached(self):
+        seen = []
+        real = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("creationflags", 0))
+            return real(*args, **kwargs)
+
+        quick = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read(); print('{\"error\": null}')"]
+        with patch.object(windows_recycle.subprocess, "Popen", spy):
+            windows_recycle._run_item(str(self.item), self.item.lstat(), 30, quick)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0] & 0x08000000, "worker not started with CREATE_NO_WINDOW")
+        self.assertFalse(seen[0] & 0x00000008, "worker started with DETACHED_PROCESS")
+
+    @unittest.skipUnless(os.name == "nt", "a real Recycle Bin exists only on Windows")
+    def test_real_recycle_is_verified_and_found_in_the_bin_by_identity(self):
+        prior = self.item.lstat()
+        result = windows_recycle.recycle([self.item])
+        self.assertEqual(result, {str(self.item): None})
+        self.assertFalse(os.path.lexists(self.item))
+        self.assertIsNotNone(windows_recycle._find_in_bin(str(self.item), prior))
 
 
 class WindowsRecycleTests(unittest.TestCase):
