@@ -110,6 +110,33 @@ def _gone_soon(pid, seconds=5.0):
     return True
 
 
+class RecycleDeadlineTests(unittest.TestCase):
+    def test_expired_batch_does_not_touch_the_shell_or_items(self):
+        with patch.object(windows_recycle, "_Shell") as shell, patch.object(windows_recycle, "_run_item") as run:
+            result = windows_recycle.recycle(["first", "second"], deadline=0, _command=["worker"])
+        self.assertEqual(list(result), ["first", "second"])
+        self.assertTrue(all("not attempted" in why for why in result.values()))
+        shell.assert_not_called()
+        run.assert_not_called()
+
+    def test_batch_limits_worker_and_preserves_previous_outcomes(self):
+        clock = [10.0]
+
+        def run(path, prior, timeout, commands, expected):
+            clock[0] += 1.0 if path == "first" else timeout
+            return (None, False) if path == "first" else ("unverified move", True)
+
+        with patch.object(windows_recycle, "_Shell"), patch.object(windows_recycle.os, "lstat"), \
+             patch.object(windows_recycle, "_record_spelling"), \
+             patch.object(windows_recycle.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(windows_recycle, "_run_item", side_effect=run) as worker:
+            result = windows_recycle.recycle(["first", "second", "third"], 2, deadline=12.5, _command=["worker"])
+        self.assertIsNone(result["first"])
+        self.assertEqual(result["second"], "unverified move")
+        self.assertIn("not attempted", result["third"])
+        self.assertEqual([call.args[2] for call in worker.call_args_list], [2, 1.5])
+
+
 class RecycleTimeoutTests(unittest.TestCase):
     """The worker is a hidden child with a deadline; a stall never hangs the caller and never deletes."""
 
