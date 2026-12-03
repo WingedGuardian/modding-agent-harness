@@ -203,6 +203,40 @@ class CheckTests(Base):
 
 
 class FetchTests(Base):
+    def test_new_release_verifies_the_tag_commit_and_workflow(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            out = release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:3], ["attestation", "verify"])
+        self.assertEqual(command[4:], ["--repo", REPO, "--signer-workflow", f"{REPO}/.github/workflows/release.yml",
+                                       "--source-ref", "refs/tags/v4.4.0", "--source-digest", COMMIT,
+                                       "--deny-self-hosted-runners"])
+        self.assertIn("GitHub attestation", out["provenance"])
+
+    def test_bad_attestation_leaves_no_candidate(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            with self.assertRaisesRegex(ValueError, "attestation verification failed"):
+                release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        self.assertFalse(list(release.updates_home(self.root).rglob("candidate.json")))
+        self.assertFalse(list(release.updates_home(self.root).rglob("*.part")))
+
+    def test_legacy_version_and_missing_gh_report_verification_level(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value=None), \
+             mock.patch.object(release.subprocess, "run") as run:
+            legacy = release.fetch(self.root, policy, FakeGitHub(version="4.3.2"))
+            current = release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        self.assertIn("not required", legacy["provenance"])
+        self.assertIn("gh unavailable", current["provenance"])
+        run.assert_not_called()
+
     def test_fetch_restores_only_the_executable_bits_of_unix_members(self):
         members = {}
         for name, system, mode in (("executable", 3, 0o4710), ("ordinary", 3, 0o644), ("dos", 0, 0o755)):
