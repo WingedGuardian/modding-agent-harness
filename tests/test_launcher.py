@@ -226,6 +226,14 @@ class CmdBehaviourTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip().lower(), str(self.ws.resolve()).lower())
 
+    def test_utf8_workspace_is_read_before_restoring_the_console_code_page(self):
+        workspace = _workspace(self.tmp.name, "Müller - 影")
+        (workspace / "cwd-witness.txt").touch()
+        launcher.write(workspace, self.out, AGENTS, name="x4", shells=("cmd",))
+        done = self._run("cmd", "/c", "if", "exist", "cwd-witness.txt", "echo", "WITNESS")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "WITNESS")
+
     def test_the_commands_exit_code_comes_back(self):
         self.assertEqual(self._run("cmd", "/c", "exit", "7").returncode, 7)
 
