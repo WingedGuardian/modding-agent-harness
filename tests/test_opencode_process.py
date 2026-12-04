@@ -94,7 +94,7 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
     """The toolkit's session notice (a newer release; a failed update) reaches OpenCode users: asked of the adapter once
     per session with its own event, kept for every later turn of that session, and never from an adapter without it."""
 
-    def drive(self, adapter_body, sessions, together=False):
+    def drive(self, adapter_body, sessions, together=False, python=None):
         node = shutil.which("node")
         if not node:
             if os.environ.get("CI"):
@@ -118,7 +118,7 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
                           ("rows.push(...await Promise.all(list.map(turn)));\n" if together else
                            "for (const s of list) rows.push(await turn(s));\n") +
                           "console.log(JSON.stringify(rows));\n")
-        env = dict(os.environ, MODDING_HARNESS_PYTHON=sys.executable, MODDING_HARNESS_NO_PYTHON_FALLBACK="1")
+        env = dict(os.environ, MODDING_HARNESS_PYTHON=python or sys.executable, MODDING_HARNESS_NO_PYTHON_FALLBACK="1")
         result = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (root / "calls.txt").read_text().split() if (root / "calls.txt").exists() else []
@@ -147,6 +147,16 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
                 for system in rows:
                     self.assertEqual(len(system), 1, system)
                     self.assertIn("GUARDS LIVE", system[0])
+
+    def test_no_python_for_the_notice_never_throws_out_of_the_hook(self):
+        # ask throws before it has a promise when no Python is found: every turn must still get the banner (drive
+        # asserts node exited 0, which an exception out of the hook would break).
+        missing = str(Path(tempfile.gettempdir()) / "no-such-python-4c1" / "python.exe")
+        rows, calls = self.drive(self.NOTICE, ["a", "a"], python=missing)
+        self.assertEqual(calls, [])
+        for system in rows:
+            self.assertEqual(len(system), 1, system)
+            self.assertIn("GUARDS LIVE", system[0])
 
     # The adapter hands a notice out ONCE (release.note marks the version as told): a second ask gets nothing.
     ONCE = ("told = Path(__file__).with_name('told')\n"
