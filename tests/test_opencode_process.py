@@ -90,5 +90,59 @@ class OpenCodeProcessTests(unittest.TestCase):
             self.assertLess(elapsed, 4, "Python discovery escaped the two-second transport budget")
 
 
+class OpenCodeSessionNoticeTests(unittest.TestCase):
+    """The toolkit's session notice (a newer release; a failed update) reaches OpenCode users: asked of the adapter once
+    per session with its own event, kept for every later turn of that session, and never from an adapter without it."""
+
+    def drive(self, adapter_body, sessions):
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("CI"):
+                self.fail("Node is required for process transport qualification")
+            self.skipTest("Node unavailable; process transport was not tested")
+        module = Path(__file__).resolve().parents[1] / "modding_harness/opencode_plugin.mjs"
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        root = Path(folder)
+        adapter = root / "adapter.py"
+        adapter.write_text("import json, sys\nfrom pathlib import Path\nevent = sys.argv[1]\n"
+                           "with open(Path(__file__).with_name('calls.txt'), 'a') as f: f.write(event + '\\n')\n"
+                           + adapter_body)
+        driver = root / "driver.mjs"
+        driver.write_text("import { createGuard } from " + json.dumps(module.as_uri()) + ";\n" +
+                          "const hooks = await createGuard({adapter:" + json.dumps(str(adapter)) +
+                          "})({directory:" + json.dumps(str(root)) + "});\nconst rows = [];\n" +
+                          "for (const s of " + json.dumps(sessions) + ") { const output = {system: []};\n" +
+                          " await hooks['experimental.chat.system.transform']({sessionID: s}, output);\n" +
+                          " rows.push(output.system); }\nconsole.log(JSON.stringify(rows));\n")
+        env = dict(os.environ, MODDING_HARNESS_PYTHON=sys.executable, MODDING_HARNESS_NO_PYTHON_FALLBACK="1")
+        result = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (root / "calls.txt").read_text().split() if (root / "calls.txt").exists() else []
+        return json.loads(result.stdout), calls
+
+    NOTICE = ("if event == 'notice':\n    print('HARNESS_OK ' + json.dumps({'decision': 'advise', 'context': 'NOTICE-4.9'}))\n"
+              "else:\n    print('HARNESS_OK ' + json.dumps({'decision': 'allow'}))\n")
+
+    def test_the_notice_is_asked_once_per_session_and_kept_for_every_turn(self):
+        rows, calls = self.drive(self.NOTICE, ["a", "a", "a", "b"])
+        for system in rows:
+            self.assertIn("GUARDS LIVE", system[0])
+            self.assertEqual(system.count("NOTICE-4.9"), 1, system)     # red if a later turn drops it or repeats it
+        self.assertEqual(calls.count("notice"), 2, calls)              # red if it is asked every turn
+
+    def test_an_adapter_without_the_notice_adds_nothing_and_keeps_the_banner(self):
+        bodies = {"inert": "print('HARNESS_OK ' + json.dumps({'decision': 'deny', 'inert': True, 'context': 'X'}))\n",
+                  "fails": "raise SystemExit(3)\n",
+                  # an adapter that answers every session-like event with its preferences (X4 before it knew notice)
+                  "allow": "print('HARNESS_OK ' + json.dumps({'decision': 'allow', 'context': 'PREFS'}))\n"}
+        for name, body in bodies.items():
+            with self.subTest(adapter=name):
+                rows, _ = self.drive(body, ["a", "a"])
+                for system in rows:
+                    self.assertEqual(len(system), 1, system)
+                    self.assertIn("GUARDS LIVE", system[0])
+
+
 if __name__ == "__main__":
     unittest.main()
