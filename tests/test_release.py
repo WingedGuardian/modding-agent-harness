@@ -226,6 +226,31 @@ class FetchTests(Base):
         self.assertFalse(list(release.updates_home(self.root).rglob("candidate.json")))
         self.assertFalse(list(release.updates_home(self.root).rglob("*.part")))
 
+    def _fetch_with_gh_result(self, returncode, stderr=b""):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=returncode, stderr=stderr)):
+            return release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+
+    def test_gh_that_is_not_signed_in_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(4, b"To get started with GitHub CLI, please run:  gh auth login\n")
+        self.assertIn("gh not signed in", out["provenance"])
+        self.assertNotIn("build info and GitHub attestation", out["provenance"])
+
+    def test_gh_too_old_for_a_flag_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(1, b"unknown flag: --source-digest\n\nUsage: ...\nunknown flag: --source-digest\n")
+        self.assertIn("gh too old", out["provenance"])
+
+    def test_a_failed_verification_refuses_and_names_gh_s_reason(self):
+        with self.assertRaisesRegex(ValueError, "attestation verification failed.*no matching attestations"):
+            self._fetch_with_gh_result(1, b"Loaded 1 attestation\nError: no matching attestations found\n")
+        self.assertFalse(list(release.updates_home(self.root).rglob("candidate.json")))
+
+    def test_another_exit_code_with_an_auth_word_still_refuses(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"gh auth login required for this subject\n")
+
     def test_legacy_version_and_missing_gh_report_verification_level(self):
         policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
                                         attest_from="4.4.0")
