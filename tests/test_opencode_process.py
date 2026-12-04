@@ -94,7 +94,7 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
     """The toolkit's session notice (a newer release; a failed update) reaches OpenCode users: asked of the adapter once
     per session with its own event, kept for every later turn of that session, and never from an adapter without it."""
 
-    def drive(self, adapter_body, sessions):
+    def drive(self, adapter_body, sessions, together=False):
         node = shutil.which("node")
         if not node:
             if os.environ.get("CI"):
@@ -112,9 +112,12 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
         driver.write_text("import { createGuard } from " + json.dumps(module.as_uri()) + ";\n" +
                           "const hooks = await createGuard({adapter:" + json.dumps(str(adapter)) +
                           "})({directory:" + json.dumps(str(root)) + "});\nconst rows = [];\n" +
-                          "for (const s of " + json.dumps(sessions) + ") { const output = {system: []};\n" +
-                          " await hooks['experimental.chat.system.transform']({sessionID: s}, output);\n" +
-                          " rows.push(output.system); }\nconsole.log(JSON.stringify(rows));\n")
+                          "const turn = async (s) => { const output = {system: []};\n" +
+                          " await hooks['experimental.chat.system.transform'](s === null ? {} : {sessionID: s}, output);\n" +
+                          " return output.system; };\nconst list = " + json.dumps(sessions) + ";\n" +
+                          ("rows.push(...await Promise.all(list.map(turn)));\n" if together else
+                           "for (const s of list) rows.push(await turn(s));\n") +
+                          "console.log(JSON.stringify(rows));\n")
         env = dict(os.environ, MODDING_HARNESS_PYTHON=sys.executable, MODDING_HARNESS_NO_PYTHON_FALLBACK="1")
         result = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -134,7 +137,9 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
     def test_an_adapter_without_the_notice_adds_nothing_and_keeps_the_banner(self):
         bodies = {"inert": "print('HARNESS_OK ' + json.dumps({'decision': 'deny', 'inert': True, 'context': 'X'}))\n",
                   "fails": "raise SystemExit(3)\n",
-                  # an adapter that answers every session-like event with its preferences (X4 before it knew notice)
+                  # an advice the adapter itself marks inert (X4 answers an event it does not know as inert)
+                  "advise-inert": "print('HARNESS_OK ' + json.dumps({'decision': 'advise', 'inert': True, 'context': 'X'}))\n",
+                  # an allow that carries text (an adapter answering any session-like event with its preferences)
                   "allow": "print('HARNESS_OK ' + json.dumps({'decision': 'allow', 'context': 'PREFS'}))\n"}
         for name, body in bodies.items():
             with self.subTest(adapter=name):
@@ -142,6 +147,24 @@ class OpenCodeSessionNoticeTests(unittest.TestCase):
                 for system in rows:
                     self.assertEqual(len(system), 1, system)
                     self.assertIn("GUARDS LIVE", system[0])
+
+    # The adapter hands a notice out ONCE (release.note marks the version as told): a second ask gets nothing.
+    ONCE = ("told = Path(__file__).with_name('told')\n"
+            "if event == 'notice' and not told.exists():\n    told.write_text('1')\n"
+            "    print('HARNESS_OK ' + json.dumps({'decision': 'advise', 'context': 'NOTICE-4.9'}))\n"
+            "else:\n    print('HARNESS_OK ' + json.dumps({'decision': 'allow'}))\n")
+
+    def test_two_first_turns_at_once_share_one_ask(self):
+        rows, calls = self.drive(self.ONCE, ["a", "a", "a"], together=True)
+        self.assertEqual(calls.count("notice"), 1, calls)              # red if each turn asks for itself
+        for system in rows:
+            self.assertEqual(system.count("NOTICE-4.9"), 1, system)     # red if the empty second answer wins
+
+    def test_a_call_with_no_session_gets_no_notice_and_does_not_use_up_one(self):
+        rows, calls = self.drive(self.ONCE, [None, "a"])
+        self.assertNotIn("NOTICE-4.9", rows[0])                          # red if a call outside a chat takes it
+        self.assertEqual(rows[1].count("NOTICE-4.9"), 1, rows[1])
+        self.assertEqual(calls.count("notice"), 1, calls)
 
 
 if __name__ == "__main__":
