@@ -238,9 +238,32 @@ class FetchTests(Base):
         self.assertIn("gh not signed in", out["provenance"])
         self.assertNotIn("build info and GitHub attestation", out["provenance"])
 
+    # Shaped like real gh 2.102 output (MEASURED 2026-12-03): the parse error is the FIRST line, then the usage text.
+    GH_USAGE_TAIL = (b"\nVerify the integrity and provenance of an artifact using its associated\n"
+                     b"cryptographically signed attestations.\n\nUSAGE\n  gh attestation verify [<file-path>] [flags]\n\n"
+                     b"LEARN MORE\n  Learn about exit codes using `gh help exit-codes`\n"
+                     b"  Learn about accessibility experiences using `gh help accessibility`\n\n")
+
     def test_gh_too_old_for_a_flag_is_reported_not_treated_as_a_forgery(self):
-        out = self._fetch_with_gh_result(1, b"unknown flag: --source-digest\n\nUsage: ...\nunknown flag: --source-digest\n")
+        out = self._fetch_with_gh_result(1, b"unknown flag: --source-digest\n" + self.GH_USAGE_TAIL)
         self.assertIn("gh too old", out["provenance"])
+        self.assertIn("--source-digest", out["provenance"])
+
+    def test_gh_without_the_attestation_command_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(1, b'unknown command "attestation" for "gh"\n\nUsage:  gh <command>\n')
+        self.assertIn("gh too old", out["provenance"])
+
+    def test_an_unknown_flag_this_code_does_not_pass_still_refuses(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"unknown flag: --something-else\n" + self.GH_USAGE_TAIL)
+
+    def test_too_old_words_after_the_first_line_still_refuse(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"Error: verification failed\nunknown flag: --source-digest\n")
+
+    def test_a_missing_attestation_refuses_and_names_gh_s_error_line(self):
+        with self.assertRaisesRegex(ValueError, "verification failed.*HTTP 404"):
+            self._fetch_with_gh_result(1, b"\nError: HTTP 404: Not Found (https://api.github.com/repos/x/y/attestations/z)\n")
 
     def test_a_failed_verification_refuses_and_names_gh_s_reason(self):
         with self.assertRaisesRegex(ValueError, "attestation verification failed.*no matching attestations"):
