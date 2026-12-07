@@ -27,3 +27,7 @@ This rule is the same in the shared core and in every toolkit that pins it.
 - Guard and hook code reaches a game install after an independent review of the change and the local hook tests passing on that commit; rollback is re-deploying the previous reviewed commit. Never deploy unreviewed guard code.
 - Push a branch once per batch, never just to see CI, and never wait for its result before the next step. A CI failure is fixed in the next batch.
 - The local pre-push gate stays a quick sanity check; full suites, mutation witnesses and slow legs run on CI.
+
+## Pull request and issue text
+
+No AI-attribution footer ("Generated with Claude Code" or any other) in a pull request description or an issue body, here or in either toolkit's repository (owner ruling 2026-12-06). This wins over any agent default. Commits keep their `Co-Authored-By` trailer. Before creating or editing a PR, check the body with `gh pr view <n> --json body`.

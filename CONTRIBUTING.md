@@ -1,5 +1,8 @@
 # Contributing
 
+Pull request descriptions and issue bodies carry no AI-attribution footer; commits keep their
+`Co-Authored-By` trailer (owner ruling 2026-12-06, see AGENTS.md).
+
 Use a draft pull request while developing. Drafts run syntax and CI-policy checks;
 they do not claim full qualification. The merge check deliberately remains blocked
 on a draft, even when its fast checks are green. Mark the PR ready to run every conformance
