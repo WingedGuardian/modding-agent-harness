@@ -226,6 +226,29 @@ class CmdBehaviourTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip().lower(), str(self.ws.resolve()).lower())
 
+    def test_utf8_workspace_is_read_before_restoring_the_console_code_page(self):
+        workspace = _workspace(self.tmp.name, "Müller - 影")
+        (workspace / "cwd-witness.txt").touch()
+        launcher.write(workspace, self.out, AGENTS, name="x4", shells=("cmd",))
+        done = self._run("cmd", "/c", "if", "exist", "cwd-witness.txt", "echo", "WITNESS")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "WITNESS")
+
+    def test_a_localized_chcp_line_ending_in_a_period_still_restores_the_code_page(self):
+        # German Windows prints "Aktive Codepage: 850." and chcp rejects "850." (MEASURED 2026-12-03). A .cmd stand-in
+        # for chcp cannot be used (a batch file called without `call` never returns), so the generated script's own
+        # chcp query is swapped for that German line; the restore still runs the real chcp, and the old parse exits 2.
+        workspace = _workspace(self.tmp.name, "Jürgen")
+        (workspace / "cwd-witness.txt").touch()
+        launcher.write(workspace, self.out, AGENTS, name="x4", shells=("cmd",))
+        script = self.out / "x4.cmd"
+        raw = script.read_bytes()
+        self.assertEqual(raw.count(b"in ('chcp')"), 1)
+        script.write_bytes(raw.replace(b"in ('chcp')", b"in ('echo Aktive Codepage: 850.')"))
+        done = self._run("cmd", "/c", "if", "exist", "cwd-witness.txt", "echo", "WITNESS")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "WITNESS")
+
     def test_the_commands_exit_code_comes_back(self):
         self.assertEqual(self._run("cmd", "/c", "exit", "7").returncode, 7)
 

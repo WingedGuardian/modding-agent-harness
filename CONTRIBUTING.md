@@ -25,6 +25,15 @@ workflow. A red run that is a timing assert on a shared runner is a test-versus-
 specification question first, never a re-run: fix the assert to the promise the
 code makes, or quarantine it with a written ticket.
 
+Maintainer hooks can call `python -B ci/prepush.py run scripts/prepush-gate.py`
+from a reviewed core checkout. The runner defaults to 2 GiB when the machine's
+resource-budget tool is installed. Keep any repository-specific checks before
+this step. For a toolkit release tag, feed the original ref-update lines to
+`ci/prepush.py qualify OWNER/REPOSITORY REMOTE_URL`. A successful result
+replaces only the repeated local test run and only for a single new version
+tag qualified on its exact public commit. Any other result runs the focused
+gate. The Git transfer itself has no game-idle wait.
+
 CI gates releases, not local work (owner ruling 2026-11-16): a merge to `master`, a tag
 or a toolkit's new core pin waits for a green full qualification; trying a change locally,
 deploying it to your own install (guard code after an independent review and the local hook

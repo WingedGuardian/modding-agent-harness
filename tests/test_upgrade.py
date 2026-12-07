@@ -14,6 +14,24 @@ def manifest(**files):
 
 
 class UpgradeTests(unittest.TestCase):
+    def test_candidate_filter_leaves_excluded_paths_out_of_the_bundle_and_plan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, source, output = base / "installed", base / "source", base / "review"
+            root.mkdir()
+            source.mkdir()
+            (root / "optional.py").write_bytes(b"local")
+            (source / "optional.py").write_bytes(b"new")
+            (source / "ordinary.py").write_bytes(b"ordinary")
+            result = upgrade.stage_review_bundle(
+                root, source, output, manifest(**{"optional.py": b"new", "ordinary.py": b"ordinary"}),
+                manifest(**{"optional.py": b"old"}), reserve=0, candidate_filter=lambda name: name != "optional.py",
+            )
+            self.assertEqual(result["excluded_candidate_files"], ["optional.py"])
+            self.assertEqual([row["path"] for row in result["plan"]["files"]], ["ordinary.py"])
+            self.assertFalse((output / "candidate/optional.py").exists())
+            self.assertEqual((root / "optional.py").read_bytes(), b"local")
+
     def test_internal_directory_redirects_cannot_supply_upgrade_authority(self):
         for location in ("installed", "source"):
             with self.subTest(location=location), tempfile.TemporaryDirectory() as folder:

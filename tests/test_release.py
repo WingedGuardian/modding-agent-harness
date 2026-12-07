@@ -203,6 +203,88 @@ class CheckTests(Base):
 
 
 class FetchTests(Base):
+    def test_new_release_verifies_the_tag_commit_and_workflow(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            out = release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:3], ["attestation", "verify"])
+        self.assertEqual(command[4:], ["--repo", REPO, "--signer-workflow", f"{REPO}/.github/workflows/release.yml",
+                                       "--source-ref", "refs/tags/v4.4.0", "--source-digest", COMMIT,
+                                       "--deny-self-hosted-runners"])
+        self.assertIn("GitHub attestation", out["provenance"])
+
+    def test_bad_attestation_leaves_no_candidate(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            with self.assertRaisesRegex(ValueError, "attestation verification failed"):
+                release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        self.assertFalse(list(release.updates_home(self.root).rglob("candidate.json")))
+        self.assertFalse(list(release.updates_home(self.root).rglob("*.part")))
+
+    def _fetch_with_gh_result(self, returncode, stderr=b""):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value="gh"), \
+             mock.patch.object(release.subprocess, "run", return_value=mock.Mock(returncode=returncode, stderr=stderr)):
+            return release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+
+    def test_gh_that_is_not_signed_in_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(4, b"To get started with GitHub CLI, please run:  gh auth login\n")
+        self.assertIn("gh not signed in", out["provenance"])
+        self.assertNotIn("build info and GitHub attestation", out["provenance"])
+
+    # Shaped like real gh 2.102 output (MEASURED 2026-12-03): the parse error is the FIRST line, then the usage text.
+    GH_USAGE_TAIL = (b"\nVerify the integrity and provenance of an artifact using its associated\n"
+                     b"cryptographically signed attestations.\n\nUSAGE\n  gh attestation verify [<file-path>] [flags]\n\n"
+                     b"LEARN MORE\n  Learn about exit codes using `gh help exit-codes`\n"
+                     b"  Learn about accessibility experiences using `gh help accessibility`\n\n")
+
+    def test_gh_too_old_for_a_flag_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(1, b"unknown flag: --source-digest\n" + self.GH_USAGE_TAIL)
+        self.assertIn("gh too old", out["provenance"])
+        self.assertIn("--source-digest", out["provenance"])
+
+    def test_gh_without_the_attestation_command_is_reported_not_treated_as_a_forgery(self):
+        out = self._fetch_with_gh_result(1, b'unknown command "attestation" for "gh"\n\nUsage:  gh <command>\n')
+        self.assertIn("gh too old", out["provenance"])
+
+    def test_an_unknown_flag_this_code_does_not_pass_still_refuses(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"unknown flag: --something-else\n" + self.GH_USAGE_TAIL)
+
+    def test_too_old_words_after_the_first_line_still_refuse(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"Error: verification failed\nunknown flag: --source-digest\n")
+
+    def test_a_missing_attestation_refuses_and_names_gh_s_error_line(self):
+        with self.assertRaisesRegex(ValueError, "verification failed.*HTTP 404"):
+            self._fetch_with_gh_result(1, b"\nError: HTTP 404: Not Found (https://api.github.com/repos/x/y/attestations/z)\n")
+
+    def test_a_failed_verification_refuses_and_names_gh_s_reason(self):
+        with self.assertRaisesRegex(ValueError, "attestation verification failed.*no matching attestations"):
+            self._fetch_with_gh_result(1, b"Loaded 1 attestation\nError: no matching attestations found\n")
+        self.assertFalse(list(release.updates_home(self.root).rglob("candidate.json")))
+
+    def test_another_exit_code_with_an_auth_word_still_refuses(self):
+        with self.assertRaises(ValueError):
+            self._fetch_with_gh_result(1, b"gh auth login required for this subject\n")
+
+    def test_legacy_version_and_missing_gh_report_verification_level(self):
+        policy = release.ReleaseProfile(REPO, "toolkit-{version}.zip", "toolkit", lambda root: "4.2.0",
+                                        attest_from="4.4.0")
+        with mock.patch.object(release.shutil, "which", return_value=None), \
+             mock.patch.object(release.subprocess, "run") as run:
+            legacy = release.fetch(self.root, policy, FakeGitHub(version="4.3.2"))
+            current = release.fetch(self.root, policy, FakeGitHub(version="4.4.0"))
+        self.assertIn("not required", legacy["provenance"])
+        self.assertIn("gh unavailable", current["provenance"])
+        run.assert_not_called()
+
     def test_fetch_restores_only_the_executable_bits_of_unix_members(self):
         members = {}
         for name, system, mode in (("executable", 3, 0o4710), ("ordinary", 3, 0o644), ("dos", 0, 0o755)):
