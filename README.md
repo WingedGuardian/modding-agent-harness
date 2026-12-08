@@ -10,6 +10,9 @@ Agents must ask for fresh, launch-specific human approval immediately before eac
 
 This is a host/agent behavior requirement. The current preservation API does not enforce game-process launch consent.
 
+Toolkits that temporarily change game settings for an approved run can use the
+[test context contract](docs/test-context.md) and its portable regression cases.
+
 The v1 contracts distinguish policy, evaluation, preservation and validation.
 Unknown tools warn and allow, with unguarded coverage. A profile that declares save
 obligations must complete evaluation; an unguarded result refuses that work. Local
