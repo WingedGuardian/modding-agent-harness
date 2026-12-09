@@ -65,6 +65,26 @@ def difference(before, after):
     return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
+def _torn_write(original, payload, live):
+    """True when LIVE is exactly what an in-place write of PAYLOAD over ORIGINAL leaves when cut off: the payload's
+    first k bytes followed by the original's bytes from k on (before the final truncate), or the whole payload."""
+    if live == payload:
+        return True
+    prefix = 0
+    for a, b in zip(live, payload):
+        if a != b:
+            break
+        prefix += 1
+    if len(live) > len(original):
+        return prefix >= len(live)
+    if len(live) < len(original):
+        return False
+    start = len(live)                       # the earliest k from which live[k:] equals original[k:]
+    while start > 0 and live[start - 1] == original[start - 1]:
+        start -= 1
+    return start <= prefix
+
+
 class Journal:
     """Immutable plan plus per-path intents, publication and restoration receipts."""
 
@@ -370,10 +390,18 @@ class Journal:
         original = absolute(self.entry(target, "original")).read_bytes()
         if sha256(original) != ordinary:
             raise ContextConflict("the retained original failed verification")
+        published = absolute(self.entry(target, "published")).read_bytes()
+        if sha256(published) != self.rows[target][1]:
+            raise ContextConflict("the retained test publication failed verification")
         authorize(target, "write", None)
         authority()
         with backend.open(target, write=True) as file:
             _, live = backend.read(file)
+            if not _torn_write(original, published, live):
+                # Something else wrote here after the cut-off write (an updater, a person): never put older bytes
+                # over it.
+                raise ContextConflict("the test's write was interrupted and the live file is no longer that partial "
+                                      "write; it is kept for a manual check")
             kept = absolute(self.entry(target, "interrupted"), missing=True)
             if not kept.exists():
                 kept.write_bytes(live)

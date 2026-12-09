@@ -43,7 +43,10 @@ class MemoryPublisher:
 
     def write(self, path, payload):
         if path in self.interrupt:
-            self.revise(path, self.interrupt.pop(path))
+            # A real cut-off in-place write: the payload's first bytes over the old file, no truncate yet.
+            cut = len(self.interrupt.pop(path))
+            old = self.rows[path][1]
+            self.revise(path, payload[:cut] + old[cut:])
             raise OSError("interrupted publication")
         self.revise(path, payload)
         return self.capture(path)[0]
@@ -161,6 +164,39 @@ class TransactionCases(unittest.TestCase):
             with self.assertRaises(ContextConflict):
                 Journal(root / "journal", "owner", "run", {root / "a": (sha256(b"a"), sha256(b"b"))},
                         reset=[root / "other"])
+
+    def test_torn_write_shapes(self):
+        from modding_harness.test_context import _torn_write
+        original, payload = b"0123456789", b"abcdef"
+        for cut in range(len(payload) + 1):
+            self.assertTrue(_torn_write(original, payload, payload[:cut] + original[cut:]), cut)
+        self.assertTrue(_torn_write(original, payload, payload))                       # written and truncated
+        self.assertTrue(_torn_write(b"ab", b"xyzw", b"xyz"))                           # grew past the original
+        self.assertFalse(_torn_write(original, payload, b"abcXYZ6789"))               # someone else's bytes
+        self.assertFalse(_torn_write(original, payload, b"abc"))                      # shorter: not a cut-off write
+        self.assertFalse(_torn_write(b"ab", b"xyzw", b"xyq"))
+
+    def test_an_interrupted_write_replaced_afterwards_is_kept(self):
+        """An updater replaced the half-written file after the crash: its bytes are never overwritten with older ones."""
+        ordinary, staged = b"enabled: true\n", b"enabled: false\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "driver.cfg"
+            backend = MemoryPublisher()
+            backend.revise(target, ordinary)
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            changes = {target: (sha256(ordinary), sha256(staged))}
+            journal = Journal(root / "journal", "owner", "run", changes)
+            journal.begin(backend, baseline)
+            backend.interrupt[target] = b"xxxx"
+            with self.assertRaises(OSError):
+                journal.publish(target, staged, backend, baseline)
+            backend.revise(target, b"enabled: updated by an installer\n")
+            report = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn("no longer that partial write", report["conflicts"][str(target)])
+            self.assertEqual(backend.capture(target)[1], b"enabled: updated by an installer\n")
 
     def test_merge_refuses_a_created_file_and_a_damaged_retained_copy(self):
         ordinary = b"a\nb\nc\nd\n"
@@ -304,7 +340,9 @@ class TransactionCases(unittest.TestCase):
             self.assertTrue((evidence / "restored.json").exists())
         if "restore_interrupted_original" in case["expect"]:
             self.assertEqual(backend.capture(cfg)[1], ordinary[cfg])          # the original is back
-            self.assertEqual(reopened.entry(cfg, "interrupted").read_bytes(), b"part")   # the partial write is kept
+            cut = len(b"part")
+            self.assertEqual(reopened.entry(cfg, "interrupted").read_bytes(),   # the partial write is kept
+                             staged[cfg][:cut] + ordinary[cfg][cut:])
         if case["id"] == "ordinary-edit-before-staging":
 
             self.assertIn(str(cfg), result["preserved"])
