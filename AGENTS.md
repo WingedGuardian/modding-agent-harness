@@ -10,6 +10,8 @@ Name the game, mode, desktop/focus impact and test profile/save. For each headle
 
 Development, deployment or test-plan approval, batches of tests, resource exemptions, previous launches and "continue" do not authorize a launch. No automatic retries or launches hidden inside test scripts. Without launch-specific confirmation, continue offline work.
 
+Start a game only through a toolkit launcher that takes a turn in the shared launch queue (X4: `x4run`; Skyrim: `vr-headless --queue`). Never write or run a script, test or helper that starts a game, its loader or SteamVR any other way. A queued test lists the files it changes so the queue backs them up and restores them (`declared_context`).
+
 - Develop changes in draft pull requests. Draft CI is fast feedback, not full qualification.
 - Mark a PR ready only when the change is ready for full conformance. New code on a ready PR requires fresh qualification.
 - Keep full suites on GitHub CI; run only focused checks locally. Preserve test isolation and fail-closed outcomes.
