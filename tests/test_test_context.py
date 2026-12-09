@@ -266,7 +266,11 @@ class TransactionCases(unittest.TestCase):
         else:
             self.assertFalse(result["conflicts"])
             self.assertTrue((evidence / "restored.json").exists())
+        if "restore_interrupted_original" in case["expect"]:
+            self.assertEqual(backend.capture(cfg)[1], ordinary[cfg])          # the original is back
+            self.assertEqual(reopened.entry(cfg, "interrupted").read_bytes(), b"part")   # the partial write is kept
         if case["id"] == "ordinary-edit-before-staging":
+
             self.assertIn(str(cfg), result["preserved"])
         if at == "while_running":
             self.assertEqual(len(result["preserved"]), 7)

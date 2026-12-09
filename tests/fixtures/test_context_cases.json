@@ -108,7 +108,7 @@
       "at": "stage_write_boundary",
       "event": "a partial write reaches the path and the publication receipt is missing",
       "actions": [{"op": "interrupt_publish", "path": "settings/config", "text": "part"}],
-      "expect": ["refuse_launch", "preserve_live_paths", "retain_recovery_evidence"]
+      "expect": ["refuse_launch", "restore_interrupted_original"]
     },
     {
       "id": "retry-after-restore",

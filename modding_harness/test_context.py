@@ -294,6 +294,8 @@ class Journal:
             if temporary is None and self.parking(target).exists():
                 raise ContextConflict("the parked original is retained because its live path is occupied")
             return baseline.get(str(target)), None
+        if not self.entry(target, "publication").exists():
+            return self._recover_interrupted(target, backend, current, authority, authorize), None
         publication = read_json(self.entry(target, "publication"))
         if temporary is None:
             if current is not None or publication.get("sha256") != ordinary:
@@ -337,6 +339,32 @@ class Journal:
         if (backend.capture(destination)[0] or {}).get("sha256") != temporary:
             raise ContextConflict("archived publication failed verification")
         return None, None
+
+    def _recover_interrupted(self, target, backend, current, authority, authorize):
+        """The test's own write was cut off (a kill or a failed write) after its intent and before its receipt: the
+        live bytes are a partial publication made under this run's exclusive handle. Keep them in the journal and put
+        the verified original back, so a crash never leaves a half-written file conflicting forever (4.5.0 review B6).
+        A created file (no original) is kept for a manual check."""
+        ordinary, _ = self.rows[target]
+        if ordinary is None or current is None:
+            raise ContextConflict("the test's write was interrupted before its receipt and there is no original to put "
+                                  "back; the live path is kept for a manual check")
+        original = absolute(self.entry(target, "original")).read_bytes()
+        if sha256(original) != ordinary:
+            raise ContextConflict("the retained original failed verification")
+        authorize(target, "write", None)
+        authority()
+        with backend.open(target, write=True) as file:
+            _, live = backend.read(file)
+            kept = absolute(self.entry(target, "interrupted"), missing=True)
+            if not kept.exists():
+                kept.write_bytes(live)
+            if sha256(kept.read_bytes()) != sha256(live):
+                raise ContextConflict("the interrupted publication could not be kept in the journal")
+            restored = backend.write(file, original)
+        if restored.get("sha256") != ordinary:
+            raise ContextConflict("restored file failed verification")
+        return restored
 
     def _undo_test_lines(self, target, original, live):
         """Someone else edited this file during the run: revert only the lines the test changed."""

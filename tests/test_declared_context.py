@@ -3,7 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from modding_harness.declared_context import DeclaredConflict, DeclaredFiles
+from unittest import mock
+
+from modding_harness import declared_context
+from modding_harness.declared_context import DeclaredConflict, DeclaredFiles, DeclaredRetry
 
 YAML = b"enabled: true\nperNPCCooldownSeconds: 60\neventHistoryCount: 35\n"
 
@@ -83,6 +86,9 @@ class DeclaredFilesCases(unittest.TestCase):
         report = context.restore()
         self.assertFalse(report["sealed"])
         self.assertEqual(self.config.read_bytes(), YAML)
+        # Review B4: unsealed, the live bytes may hold someone else's edit; they are kept before the original goes back.
+        self.assertEqual((self.root / "journal/0000.before-restore").read_bytes(), b"half-staged")
+        self.assertEqual(report["before_restore"], {str(self.config): str(self.root / "journal/0000.before-restore")})
 
     def test_a_file_the_test_deleted_comes_back(self):
         context = self.capture([self.config])
@@ -121,6 +127,35 @@ class DeclaredFilesCases(unittest.TestCase):
         self.capture([self.config])
         with self.assertRaises(FileExistsError):              # one journal per run, never reused
             self.capture([self.config])
+
+    def test_a_restored_run_cannot_be_sealed(self):
+        context = self.capture([self.config])
+        context.restore()
+        with self.assertRaises(DeclaredConflict):
+            context.seal()
+
+    def test_a_transient_error_is_not_recorded_as_restored_and_a_retry_finishes(self):
+        """Review B5: a sharing violation is retryable: no restored.json (the turn and the game-file hold stay), and
+        the next restore completes."""
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"true", b"false"))
+        context.seal()
+        with mock.patch.object(declared_context, "_replace", side_effect=PermissionError("in use")):
+            with self.assertRaises(DeclaredRetry):
+                context.restore()
+        self.assertIsNone(context.restored())
+        report = context.restore()
+        self.assertEqual(report["restored"], [str(self.config)])
+        self.assertEqual(self.config.read_bytes(), YAML)
+
+    def test_a_deliberate_refusal_is_final(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"enabled: true", b"enabled: false"))
+        context.seal()
+        self.config.write_bytes(YAML.replace(b"enabled: true", b"enabled: maybe"))     # same line: a clash
+        report = context.restore()
+        self.assertIn(str(self.config), report["kept"])
+        self.assertIsNotNone(context.restored())
 
     def test_sealing_twice_refuses(self):
         context = self.capture([self.config])
