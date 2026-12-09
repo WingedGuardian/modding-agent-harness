@@ -15,6 +15,8 @@ from pathlib import Path
 
 from . import durable
 
+_is_reserved = getattr(os.path, "isreserved", lambda part: Path(part).is_reserved())
+
 
 class ContextConflict(ValueError):
     """An operation is unproven, stale, or requires reconciliation."""
@@ -31,7 +33,7 @@ def absolute(path, *, missing=False):
         raise ContextConflict(f"expected a plain absolute path: {path}")
     if os.name == "nt" and any(
         re.search(r'[<>:"|?*\x00-\x1f]', part) or part.endswith((" ", "."))
-        or Path(part).is_reserved() for part in path.parts[1:]
+        or _is_reserved(part) for part in path.parts[1:]
     ):
         raise ContextConflict(f"expected an ordinary Windows file name: {path}")
     for p in (*reversed(path.parents), path):
