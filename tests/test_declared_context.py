@@ -131,3 +131,54 @@ class DeclaredFilesCases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GameFiles(unittest.TestCase):
+    """User ruling 2026-12-09: files the test's game rewrites during the run go back whatever changed them."""
+
+    def setUp(self):
+        self._folder = tempfile.TemporaryDirectory()
+        self.root = Path(self._folder.name).resolve()
+        self.settings = self.root / "SkyrimNet/config/Agents.yaml"
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_bytes(b"model: a\ntemperature: 0.7\n")
+
+    def tearDown(self):
+        self._folder.cleanup()
+
+    def test_a_game_file_changed_during_the_run_is_reset_and_its_live_copy_kept(self):
+        context = DeclaredFiles.capture(self.root / "journal", "owner", "run", [], game_files=[self.settings])
+        context.seal()
+        live = b"model: b\ntemperature: 0.9\n"            # the game rewrote it while the test played
+        self.settings.write_bytes(live)
+        report = context.restore()
+        self.assertEqual(self.settings.read_bytes(), b"model: a\ntemperature: 0.7\n")
+        self.assertEqual(report["reset"], [str(self.settings)])
+        self.assertEqual((self.root / "journal/0000.after-run").read_bytes(), live)
+
+    def test_an_untouched_game_file_stays_and_a_created_one_is_removed(self):
+        created = self.root / "SkyrimNet/config/new.yaml"
+        context = DeclaredFiles.capture(self.root / "journal", "owner", "run", [], game_files=[self.settings, created])
+        context.seal()
+        created.write_bytes(b"made during the run\n")
+        report = context.restore()
+        self.assertEqual(report["unchanged"], [str(self.settings)])
+        self.assertFalse(created.exists())
+        self.assertEqual((self.root / "journal/0001.after-run").read_bytes(), b"made during the run\n")
+
+    def test_test_files_and_game_files_are_handled_each_their_own_way(self):
+        other = self.root / "mod.ini"
+        other.write_bytes(b"a=1\nb=2\nc=3\n")
+        context = DeclaredFiles.capture(self.root / "journal", "owner", "run", [other], game_files=[self.settings])
+        other.write_bytes(b"a=9\nb=2\nc=3\n")
+        context.seal()
+        other.write_bytes(b"a=9\nb=2\nc=4\n")               # someone else's edit to a TEST file is kept
+        self.settings.write_bytes(b"model: z\n")
+        report = context.restore()
+        self.assertEqual(other.read_bytes(), b"a=1\nb=2\nc=4\n")
+        self.assertEqual(report["merged"], [str(other)])
+        self.assertEqual(report["reset"], [str(self.settings)])
+
+    def test_a_file_listed_both_ways_refuses(self):
+        with self.assertRaises(DeclaredConflict):
+            DeclaredFiles.capture(self.root / "journal", "owner", "run", [self.settings], game_files=[self.settings])
