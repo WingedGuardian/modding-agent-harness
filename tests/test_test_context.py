@@ -172,15 +172,71 @@ class TransactionCases(unittest.TestCase):
 
     def test_a_cut_off_restore_is_finished_by_the_next_one(self):
         """Re-review N4: `off` killed while writing the original back leaves original[:k] + test[k:]; the next `off`
-        recognises its own cut-off write and finishes it instead of conflicting forever."""
+        finds its own recorded restore and finishes it instead of conflicting forever."""
         ordinary, staged = b"MZ OpenComposite build 1234567890", b"MZ Valve openvr_api 0987654321!!"
         with tempfile.TemporaryDirectory() as folder:
-            target, backend, observe, changes = self._published_journal(Path(folder).resolve(), ordinary, staged)
-            backend.revise(target, ordinary[:9] + staged[9:])           # the cut-off restore
-            report = Journal(Path(folder).resolve() / "journal", "owner", "run", changes).restore(
+            root = Path(folder).resolve()
+            target, backend, observe, changes = self._published_journal(root, ordinary, staged)
+            backend.interrupt[target] = b"x" * 9                          # the restore's write stops after 9 bytes
+            first = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), first["conflicts"])
+            self.assertEqual(backend.capture(target)[1], ordinary[:9] + staged[9:])
+            report = Journal(root / "journal", "owner", "run", changes).restore(
                 backend, observe, lambda: None, lambda *_: None)
             self.assertFalse(report["conflicts"])
             self.assertEqual(backend.capture(target)[1], ordinary)
+
+    def test_an_edit_after_a_cut_off_restore_is_kept(self):
+        """A recorded restore was cut off, then someone wrote other bytes: the record alone never authorises
+        overwriting them; LIVE must be exactly that cut-off write."""
+        ordinary, staged = b"MZ OpenComposite build 1234567890", b"MZ Valve openvr_api 0987654321!!"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target, backend, observe, changes = self._published_journal(root, ordinary, staged)
+            backend.interrupt[target] = b"x" * 9
+            Journal(root / "journal", "owner", "run", changes).restore(backend, observe, lambda: None, lambda *_: None)
+            backend.revise(target, b"MZ a newer build someone installed")
+            report = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), report["conflicts"])
+            self.assertEqual(backend.capture(target)[1], b"MZ a newer build someone installed")
+
+    def test_an_edit_that_looks_like_a_cut_off_restore_is_never_overwritten(self):
+        """Round 3 (data loss before this fix): original `volume=50`, the test publishes `volume=99`, someone sets
+        `volume=59`. Byte by byte that is original[:8] + test[8:], but no restore of this file was ever started, so it
+        is someone's edit: it clashes with the test's line and is kept."""
+        ordinary, staged, edited = b"volume=50\n", b"volume=99\n", b"volume=59\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target, backend, observe, changes = self._published_journal(root, ordinary, staged)
+            backend.revise(target, edited)
+            report = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), report["conflicts"])
+            self.assertEqual(backend.capture(target)[1], edited)
+
+    def test_an_interrupted_publication_overwritten_by_an_edit_is_kept(self):
+        """Round 3, the recovery side: the test's write was cut off, then someone edited the file into a byte mix."""
+        ordinary, staged = b"volume=50\n", b"volume=99\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "settings.cfg"
+            backend = MemoryPublisher()
+            backend.revise(target, ordinary)
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            changes = {target: (sha256(ordinary), sha256(staged))}
+            journal = Journal(root / "journal", "owner", "run", changes)
+            journal.begin(backend, baseline)
+            backend.interrupt[target] = b"x" * 3
+            with self.assertRaises(OSError):
+                journal.publish(target, staged, backend, baseline)
+            backend.revise(target, b"volume=59\n")
+            report = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), report["conflicts"])
+            self.assertEqual(backend.capture(target)[1], b"volume=59\n")
 
     def test_a_foreign_binary_change_is_still_kept(self):
         ordinary, staged = b"MZ OpenComposite build 1234567890", b"MZ Valve openvr_api 0987654321!!"
@@ -214,18 +270,17 @@ class TransactionCases(unittest.TestCase):
                 Journal(root / "journal", "owner", "run", {root / "a": (sha256(b"a"), sha256(b"b"))},
                         reset=[root / "other"])
 
-    def test_own_write_shapes(self):
-        from modding_harness.test_context import _own_writes_only
+    def test_torn_write_shapes(self):
+        from modding_harness.test_context import _torn_write
         original, payload = b"0123456789", b"abcdef"
         for cut in range(len(payload) + 1):
-            self.assertTrue(_own_writes_only(original, payload, payload[:cut] + original[cut:]), cut)
-        self.assertTrue(_own_writes_only(original, payload, payload))                 # written and truncated
-        self.assertTrue(_own_writes_only(b"ab", b"xyzw", b"xyz"))                     # grew past the original
-        # N4: a restore of the original over a cut-off write, itself cut off: three runs
-        self.assertTrue(_own_writes_only(original, payload, original[:2] + payload[2:5] + original[5:]))
-        self.assertFalse(_own_writes_only(original, payload, b"abcXYZ6789"))         # someone else's bytes
-        self.assertFalse(_own_writes_only(original, payload, b"abc"))                # shorter than both: not ours
-        self.assertFalse(_own_writes_only(b"ab", b"xyzw", b"xyq"))
+            self.assertTrue(_torn_write(original, payload, payload[:cut] + original[cut:]), cut)
+        self.assertTrue(_torn_write(original, payload, payload))                       # written and truncated
+        self.assertTrue(_torn_write(b"ab", b"xyzw", b"xyz"))                           # grew past the original
+        self.assertFalse(_torn_write(original, payload, b"abcXYZ6789"))               # someone else's bytes
+        self.assertFalse(_torn_write(original, payload, b"abc"))                      # shorter: not a cut-off write
+        self.assertFalse(_torn_write(b"ab", b"xyzw", b"xyq"))
+        self.assertFalse(_torn_write(b"volume=50\n", b"volume=99\n", b"volume=59\n"))   # round 3: a byte mix
 
     def test_a_cut_off_recovery_of_a_cut_off_write_is_finished_next_time(self):
         """Round-2 N4: the publication was cut off, and so was the restore that recovered it; the next restore still
