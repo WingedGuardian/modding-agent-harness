@@ -68,7 +68,7 @@ def difference(before, after):
 class Journal:
     """Immutable plan plus per-path intents, publication and restoration receipts."""
 
-    def __init__(self, path, owner, run, changes):
+    def __init__(self, path, owner, run, changes, reset=()):
         self.path = absolute(path, missing=True)
         self.owner, self.run = owner, run
         if not isinstance(owner, str) or not owner or not isinstance(run, str) or not run:
@@ -89,6 +89,14 @@ class Journal:
             {"target": str(target), "ordinary": hashes[0], "temporary": hashes[1]}
             for target, hashes in self.rows.items()
         ]}
+        # RESET: files the started program itself rewrites while it runs (SteamVR's settings on start and exit). Every
+        # change to one after the launch is the run's own, like a game file: the launch fence does not compare it once
+        # the program is up, and restore puts the original back, keeping the live copy (NNNN.after-run).
+        self.reset = {absolute(target, missing=True) for target in reset}
+        if any(target not in self.rows or None in self.rows[target] for target in self.reset):
+            raise ContextConflict("a reset path must be a planned, updated file")
+        if self.reset:
+            self.proof["reset"] = sorted(str(target) for target in self.reset)
         self._numbers = {target: index for index, target in enumerate(self.rows)}
 
     def begin(self, backend, baseline):
@@ -187,14 +195,17 @@ class Journal:
         self.check(expected, observe())
         self.record("prepared", {"owner": self.owner, "run": self.run, "snapshot": expected})
 
-    def verify(self, observe):
+    def verify(self, observe, *, running=False):
+        """RUNNING: the program that rewrites the reset paths has started, so they are not compared."""
         self.load()
         if (self.path / "restored.json").exists():
             raise ContextConflict("this test context has already been restored")
         row = self.read("prepared")
         if row.get("owner") != self.owner or row.get("run") != self.run:
             raise ContextConflict("prepared snapshot is for another run")
-        self.check(row["snapshot"], observe())
+        skip = {str(target) for target in self.reset} if running else set()
+        self.check({p: v for p, v in row["snapshot"].items() if p not in skip},
+                   {p: v for p, v in observe().items() if p not in skip})
 
     @staticmethod
     def check(expected, current):
@@ -279,6 +290,7 @@ class Journal:
                      and (p not in completed or completed[p] != current.get(p))]
         report = {"owner": self.owner, "run": self.run, "preserved": preserved, "conflicts": conflicts,
                   "merged": sorted(merged),
+                  "reset": sorted(str(target) for target in self.reset if self.entry(target, "after-run").exists()),
                   "observed_changes": {p: {"before": baseline.get(p), "after": current.get(p)}
                                        for p in sorted(set(preserved) | conflicts.keys())}}
         if conflicts:
@@ -324,7 +336,13 @@ class Journal:
         with backend.open(target, write=destination is None, move=destination is not None) as file:
             observed, live = backend.read(file)
             payload, merge = original if destination is None else None, None
-            if observed != publication:
+            if observed != publication and target in self.reset and observed is not None:
+                kept = absolute(self.entry(target, "after-run"), missing=True)
+                if not kept.exists():
+                    kept.write_bytes(live)
+                if sha256(kept.read_bytes()) != sha256(live):
+                    raise ContextConflict("the run's copy of a reset file could not be kept in the journal")
+            elif observed != publication:
                 if destination is not None or observed is None or observed.get("sha256") == temporary:
                     # A deletion, replacement or metadata-only change is kept and reported, never merged.
                     raise ContextConflict("file identity, bytes or metadata no longer match this publication")

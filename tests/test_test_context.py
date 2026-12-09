@@ -126,6 +126,42 @@ class TransactionCases(unittest.TestCase):
                     self.assertEqual(report["merged"], [])
                     self.assertFalse((root / "journal/restored.json").exists())
 
+    def test_a_reset_file_rewritten_by_the_started_program_goes_back_and_its_copy_is_kept(self):
+        """Review B3: SteamVR rewrites its settings when it starts and exits (often reformatting the whole JSON). A
+        reset path is the run's own: the running fence skips it, and restore puts the original back."""
+        ordinary = b'{"steamvr": {"enableHomeApp": true}}\n'
+        staged = b'{"steamvr": {"forcedDriver": "null"}}\n'
+        rewritten = b'{\n   "steamvr" : {\n      "forcedDriver" : "null"\n   }\n}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "steamvr.vrsettings"
+            backend = MemoryPublisher()
+            backend.revise(target, ordinary)
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            changes = {target: (sha256(ordinary), sha256(staged))}
+            journal = Journal(root / "journal", "owner", "run", changes, reset=[target])
+            journal.begin(backend, baseline)
+            expected = dict(baseline, **{str(target): journal.publish(target, staged, backend, baseline)})
+            journal.prepare(expected, observe)
+            backend.revise(target, rewritten)                      # SteamVR starts and rewrites the file
+            with self.assertRaises(ContextConflict):
+                journal.verify(observe)                            # before the program runs: still compared
+            journal.verify(observe, running=True)                  # once it runs: its own file
+            report = Journal(root / "journal", "owner", "run", changes, reset=[target]).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(report["conflicts"])
+            self.assertEqual(report["reset"], [str(target)])
+            self.assertEqual(backend.capture(target)[1], ordinary)
+            self.assertEqual(journal.entry(target, "after-run").read_bytes(), rewritten)
+
+    def test_a_reset_path_must_be_an_updated_planned_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            with self.assertRaises(ContextConflict):
+                Journal(root / "journal", "owner", "run", {root / "a": (sha256(b"a"), sha256(b"b"))},
+                        reset=[root / "other"])
+
     def test_merge_refuses_a_created_file_and_a_damaged_retained_copy(self):
         ordinary = b"a\nb\nc\nd\n"
         staged = b"A\nb\nc\nd\n"
