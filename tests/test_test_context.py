@@ -1,0 +1,203 @@
+"""Portable lifecycle fixtures and actual Windows publication witnesses."""
+import json
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+
+from modding_harness.context_windows import WindowsPublisher
+from modding_harness.test_context import ContextConflict, Journal, sha256
+
+CASES = json.loads((Path(__file__).parent / "fixtures/test_context_cases.json").read_text(encoding="utf-8"))
+
+
+class MemoryPublisher:
+    def __init__(self):
+        self.rows = {}
+        self.serial = 0
+        self.interrupt = {}
+
+    def require(self):
+        pass
+
+    def revise(self, path, data, *, fresh=False):
+        self.serial += 1
+        identity = self.serial if fresh or path not in self.rows else self.rows[path][0]["stat"][0]
+        self.rows[path] = ({"stat": [identity, self.serial], "sha256": sha256(data)}, data)
+
+    def capture(self, path):
+        return self.rows.get(path, (None, None))
+
+    @contextmanager
+    def open(self, path, *, write=False, create=False, move=False):
+        if create:
+            if path in self.rows:
+                raise FileExistsError(path)
+            self.revise(path, b"")
+        elif path not in self.rows:
+            raise FileNotFoundError(path)
+        yield path
+
+    read = capture
+
+    def write(self, path, payload):
+        if path in self.interrupt:
+            self.revise(path, self.interrupt.pop(path))
+            raise OSError("interrupted publication")
+        self.revise(path, payload)
+        return self.capture(path)[0]
+
+    def move(self, path, destination):
+        if destination in self.rows:
+            raise FileExistsError(destination)
+        self.rows[destination] = self.rows.pop(path)
+
+
+class TransactionCases(unittest.TestCase):
+    def test_portable_contract_cases(self):
+        for case in CASES["cases"]:
+            with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as folder:
+                self.run_case(Path(folder).resolve(), case)
+
+    def run_case(self, root, case):
+        backend = MemoryPublisher()
+        live, evidence = root / "live", root / "evidence"
+        ordinary = {live / p: data.encode() for p, data in CASES["baseline"].items()}
+        staged = {live / p: data.encode() for p, data in CASES["stage"].items()}
+        changes = {p: (sha256(ordinary[p]) if p in ordinary else None, sha256(data))
+                   for p, data in staged.items()}
+        for path, data in ordinary.items():
+            backend.revise(path, data)
+        state = {"owner": "owner", "active": None}
+        dirs = {}
+        at = case["at"]
+
+        def observe():
+            return {**dirs, **{str(p): stamp for p, (stamp, _) in backend.rows.items()
+                              if p.is_relative_to(live)}}
+
+        def authority():
+            if state["owner"] != "owner" or state["active"] not in (None, "run"):
+                raise ContextConflict("foreign or incomplete run")
+
+        def actions():
+            for step in case["actions"]:
+                verb = step["op"]
+                path = live / step["path"] if "path" in step else None
+                data = step.get("text", "").encode()
+                if verb == "claim_slot":
+                    state["owner"] = step["owner"]
+                elif verb in ("leave_prior_marker", "change_marker"):
+                    state["active"] = step["run"]
+                elif verb in ("create", "edit", "replace"):
+                    backend.revise(path, data, fresh=verb == "replace")
+                elif verb == "remove":
+                    del backend.rows[path]
+                elif verb == "rename":
+                    backend.rows[live / step["to"]] = backend.rows.pop(path)
+                elif verb == "mkdir":
+                    dirs[str(path)] = {"directory": [1]}
+                elif verb == "change_metadata":
+                    backend.revise(path, backend.capture(path)[1])
+                elif verb == "interrupt_publish":
+                    backend.interrupt[path] = data
+                else:
+                    self.fail(f"unhandled fixture operation {verb}")
+
+        if at == "before_capture":
+            actions()
+            unchanged = observe()
+            with self.assertRaises(ContextConflict):
+                authority()
+                Journal(evidence, "owner", "run", changes).begin(backend, unchanged)
+            self.assertEqual(observe(), unchanged)
+            return
+        journal = Journal(evidence, "owner", "run", changes)
+        baseline = observe()
+        journal.begin(backend, baseline)
+        state["active"] = "run"
+        if at == "stage_write_boundary":
+            actions()
+        intended = dict(baseline)
+        error = None
+        # Stage the fixture first so a later refused config operation has a real cleanup case.
+        for path, data in reversed(tuple(staged.items())):
+            try:
+                intended[str(path)] = journal.publish(path, data, backend, baseline)
+            except (ContextConflict, OSError) as exc:
+                error = exc
+        if "refuse_stage" in case["expect"] or case["id"] == "interrupted-publication":
+            self.assertIsNotNone(error)
+        else:
+            self.assertIsNone(error)
+            journal.prepare(intended, observe)
+        if at == "before_launch":
+            actions()
+            with self.assertRaises(ContextConflict):
+                authority()
+                journal.verify(observe)
+            if state["active"] != "run":
+                self.assertTrue((evidence / "prepared.json").is_file())
+                self.assertTrue((live / "mods/example/fixture") in backend.rows)
+                return
+        elif error is None:
+            journal.verify(observe)
+        if at == "while_running":
+            actions()
+        injected = False
+
+        def authorize(path, _op, _destination):
+            nonlocal injected
+            if at == "restore_write_boundary" and path == live / "settings/config" and not injected:
+                actions()
+                injected = True
+
+        # A new process reconstructs the journal using its approved plan.
+        reopened = Journal(evidence, "owner", "run", changes)
+        result = reopened.restore(backend, observe, authority, authorize)
+        cfg = live / "settings/config"
+        fixture = live / "mods/example/fixture"
+        self.assertNotIn(fixture, backend.rows)
+        self.assertEqual(backend.capture(reopened.archive(fixture))[1], staged[fixture])
+        if "retain_recovery_evidence" in case["expect"]:
+            self.assertIn(str(cfg), result["conflicts"])
+            self.assertFalse((evidence / "restored.json").exists())
+        else:
+            self.assertFalse(result["conflicts"])
+            self.assertTrue((evidence / "restored.json").exists())
+        if case["id"] == "ordinary-edit-before-staging":
+            self.assertIn(str(cfg), result["preserved"])
+        if at == "while_running":
+            self.assertEqual(len(result["preserved"]), 7)
+        if at == "after_verified_restore":
+            actions()
+            unchanged = observe()
+            self.assertEqual(reopened.restore(backend, observe, authority, authorize), result)
+            self.assertEqual(observe(), unchanged)
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows NTFS")
+class WindowsOperations(unittest.TestCase):
+    def test_windows_exclusivity_and_directory_ownership(self):
+        backend = WindowsPublisher()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            private = root / "private"
+            target = root / "fixture"
+            private.mkdir()
+            identity = backend.publish_directory(private, target)
+            file = target / "test.txt"
+            with backend.open(file, write=True, create=True) as handle:
+                with self.assertRaises(PermissionError):
+                    file.write_bytes(b"foreign")
+                publication = backend.write(handle, b"fixture")
+            with self.assertRaises(OSError):
+                backend.remove_empty_directory(target, identity)
+            archive = root / "archive.txt"
+            with backend.open(file, move=True) as handle:
+                self.assertEqual(backend.read(handle)[0], publication)
+                backend.move(handle, archive)
+            self.assertEqual(archive.read_bytes(), b"fixture")
+            backend.remove_empty_directory(target, identity)
+            self.assertFalse(target.exists())

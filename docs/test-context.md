@@ -68,3 +68,16 @@ UTF-8. An adapter chooses a valid local representation for setting values
 and a stable metadata update for its filesystem. Cases use the adapter's own
 queue, journal and file operations. Case outcomes alone do not qualify a
 platform's file publication semantics.
+
+`modding_harness.test_context.Journal` implements the reusable file lifecycle.
+The adapter supplies an authoritative plan, a wider observation function and the
+ownership and authorization callbacks. Keep the journal in the toolkit's own
+state area, establish the launch fence before delegating to the game launcher,
+and carry any recovery conflict into the toolkit's run status.
+
+`modding_harness.context_windows.WindowsPublisher` provides publication for
+regular single-link files on local Windows NTFS. It pins directory ancestors,
+checks and writes through the exclusive handle, and uses no-clobber handle
+renames to retain new fixtures in a same-volume journal. An interrupted write
+without verified publication evidence may require operator reconciliation.
+The portable lifecycle can be tested independently of the filesystem backend.
