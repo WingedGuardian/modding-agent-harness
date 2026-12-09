@@ -148,6 +148,27 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertEqual(report["restored"], [str(self.config)])
         self.assertEqual(self.config.read_bytes(), YAML)
 
+    def test_a_missing_journal_copy_is_final_not_retried_forever(self):
+        """Re-review N3: a permanent error reading the journal is a refusal (kept), so the turn can be released."""
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"true", b"false"))
+        context.seal()
+        (self.root / "journal/0000.original").unlink()
+        report = context.restore()
+        self.assertIn("cannot be read", report["kept"][str(self.config)])
+        self.assertIsNotNone(context.restored())
+
+    def test_give_up_records_a_persistent_os_error_as_kept(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"true", b"false"))
+        context.seal()
+        with mock.patch.object(declared_context, "_replace", side_effect=PermissionError("denied")):
+            with self.assertRaises(DeclaredRetry):
+                context.restore()
+            report = context.restore(give_up=True)
+        self.assertIn("given up by the user", report["kept"][str(self.config)])
+        self.assertIsNotNone(context.restored())
+
     def test_a_deliberate_refusal_is_final(self):
         context = self.capture([self.config])
         self.config.write_bytes(YAML.replace(b"enabled: true", b"enabled: false"))
@@ -191,6 +212,39 @@ class GameFiles(unittest.TestCase):
         self.assertEqual(report["reset"], [str(self.settings)])
         self.assertEqual((self.root / "journal/0000.after-run").read_bytes(), live)
         self.assertEqual(report["after_run"], {str(self.settings): str(self.root / "journal/0000.after-run")})
+
+    def test_a_retried_reset_still_names_the_reset_file_and_keeps_each_run_version(self):
+        """Re-review N8: a retry after a failed attempt reports the game file as reset with its copy, and a second,
+        different live version is kept beside the first (named by hash), never refused."""
+        context = DeclaredFiles.capture(self.root / "journal", "owner", "run", [], game_files=[self.settings])
+        context.seal()
+        self.settings.write_bytes(b"model: first rewrite\n")
+        with mock.patch.object(declared_context, "_replace", side_effect=PermissionError("in use")):
+            with self.assertRaises(DeclaredRetry):
+                context.restore()
+        self.settings.write_bytes(b"model: second rewrite\n")        # the game wrote again before the retry
+        report = context.restore()
+        self.assertEqual(report["reset"], [str(self.settings)])
+        self.assertEqual(self.settings.read_bytes(), b"model: a\ntemperature: 0.7\n")
+        kept = sorted(p.read_bytes() for p in (self.root / "journal").glob("0000.after-run*"))
+        self.assertEqual(kept, [b"model: first rewrite\n", b"model: second rewrite\n"])
+
+    def test_a_retry_after_the_reset_landed_reports_it_as_reset(self):
+        context = DeclaredFiles.capture(self.root / "journal", "owner", "run", [], game_files=[self.settings])
+        context.seal()
+        self.settings.write_bytes(b"model: b\n")
+        real = DeclaredFiles._record
+
+        def record(this, name, value):
+            if name == "restored":
+                raise PermissionError("disk")           # the reset landed, the final record did not
+            return real(this, name, value)
+        with mock.patch.object(DeclaredFiles, "_record", record):
+            with self.assertRaises(PermissionError):
+                context.restore()
+        report = context.restore()
+        self.assertEqual(report["reset"], [str(self.settings)])
+        self.assertIn(str(self.settings), report["after_run"])
 
     def test_an_untouched_game_file_stays_and_a_created_one_is_removed(self):
         created = self.root / "SkyrimNet/config/new.yaml"

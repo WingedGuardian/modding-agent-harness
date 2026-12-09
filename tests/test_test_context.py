@@ -158,6 +158,55 @@ class TransactionCases(unittest.TestCase):
             self.assertEqual(backend.capture(target)[1], ordinary)
             self.assertEqual(journal.entry(target, "after-run").read_bytes(), rewritten)
 
+    def _published_journal(self, root, ordinary, staged, reset=()):
+        target = root / "openvr_api.dll"
+        backend = MemoryPublisher()
+        backend.revise(target, ordinary)
+        observe = lambda: {str(target): backend.capture(target)[0]}
+        baseline = observe()
+        changes = {target: (sha256(ordinary), sha256(staged))}
+        journal = Journal(root / "journal", "owner", "run", changes, reset=reset and [target])
+        journal.begin(backend, baseline)
+        journal.publish(target, staged, backend, baseline)
+        return target, backend, observe, changes
+
+    def test_a_cut_off_restore_is_finished_by_the_next_one(self):
+        """Re-review N4: `off` killed while writing the original back leaves original[:k] + test[k:]; the next `off`
+        recognises its own cut-off write and finishes it instead of conflicting forever."""
+        ordinary, staged = b"MZ OpenComposite build 1234567890", b"MZ Valve openvr_api 0987654321!!"
+        with tempfile.TemporaryDirectory() as folder:
+            target, backend, observe, changes = self._published_journal(Path(folder).resolve(), ordinary, staged)
+            backend.revise(target, ordinary[:9] + staged[9:])           # the cut-off restore
+            report = Journal(Path(folder).resolve() / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(report["conflicts"])
+            self.assertEqual(backend.capture(target)[1], ordinary)
+
+    def test_a_foreign_binary_change_is_still_kept(self):
+        ordinary, staged = b"MZ OpenComposite build 1234567890", b"MZ Valve openvr_api 0987654321!!"
+        with tempfile.TemporaryDirectory() as folder:
+            target, backend, observe, changes = self._published_journal(Path(folder).resolve(), ordinary, staged)
+            backend.revise(target, b"MZ a newer build someone installed")
+            report = Journal(Path(folder).resolve() / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), report["conflicts"])
+            self.assertEqual(backend.capture(target)[1], b"MZ a newer build someone installed")
+
+    def test_a_second_rewrite_of_a_reset_file_is_kept_beside_the_first(self):
+        """Re-review N8: SteamVR rewrote its settings again after a failed restore: both versions are kept."""
+        ordinary, staged = b'{"a": 1}\n', b'{"a": 2}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target, backend, observe, changes = self._published_journal(root, ordinary, staged, reset=True)
+            journal = Journal(root / "journal", "owner", "run", changes, reset=[target])
+            journal._keep_copy(target, "after-run", b'{"a": 3}\n')     # kept by the earlier, failed attempt
+            backend.revise(target, b'{\n "a": 4\n}\n')
+            report = journal.restore(backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(report["conflicts"])
+            self.assertEqual(report["reset"], [str(target)])
+            kept = sorted(p.read_bytes() for p in (root / "journal").glob(journal.entry(target, "after-run").name + "*"))
+            self.assertEqual(kept, sorted([b'{"a": 3}\n', b'{\n "a": 4\n}\n']))
+
     def test_a_reset_path_must_be_an_updated_planned_file(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
