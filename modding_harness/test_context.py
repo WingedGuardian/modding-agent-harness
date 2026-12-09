@@ -79,8 +79,10 @@ class Journal:
             if (target in self.rows or self.path.is_relative_to(target)
                     or target.is_relative_to(self.path)):
                 raise ContextConflict(f"invalid or overlapping transaction path: {target}")
-            for digest in (before, after) if before is not None else (after,):
-                if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            if before is None and after is None:
+                raise ContextConflict(f"transaction path has no ordinary or temporary file: {target}")
+            for digest in (before, after):
+                if digest is not None and (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
                     raise ContextConflict(f"invalid transaction digest for {target}")
             self.rows[target] = (before, after)
         self.proof = {"version": 1, "owner": owner, "run": run, "paths": [
@@ -123,6 +125,9 @@ class Journal:
     def archive(self, target):
         return self.entry(target, "removed")
 
+    def parking(self, target):
+        return self.entry(target, "parked")
+
     def record(self, kind, row):
         durable.atomic_json(self.path / f"{kind}.json", row)
 
@@ -132,6 +137,8 @@ class Journal:
     def publish(self, target, payload, backend, baseline):
         """Journal intent and record the readback while the exclusive handle is held."""
         ordinary, temporary = self.rows[target]
+        if temporary is None:
+            raise ContextConflict("an absent temporary file must be parked through its handle")
         if sha256(payload) != temporary:
             raise ContextConflict(f"temporary input failed its approved digest: {target}")
         expected = baseline.get(str(target))
@@ -156,6 +163,20 @@ class Journal:
                 durable.atomic_json(self.entry(target, "skipped"), {"why": "creation refused"})
             raise
         return publication
+
+    def park(self, target, backend, baseline):
+        """Temporarily remove an ordinary file by moving its verified handle to the journal."""
+        ordinary, temporary = self.rows[target]
+        expected = baseline.get(str(target))
+        if temporary is not None or expected is None or expected.get("sha256") != ordinary:
+            raise ContextConflict(f"parking does not match the approved ordinary file: {target}")
+        durable.atomic_json(self.entry(target, "intent"), self._intent(target))
+        with backend.open(target, move=True) as file:
+            if backend.read(file)[0] != expected:
+                durable.atomic_json(self.entry(target, "skipped"), {"why": "drift before write"})
+                raise ContextConflict(f"ordinary file changed before parking: {target}")
+            backend.move(file, self.parking(target))
+            durable.atomic_json(self.entry(target, "publication"), backend.read(file)[0])
 
     def prepare(self, expected, observe):
         self.check(expected, observe())
@@ -206,7 +227,8 @@ class Journal:
                 or (ordinary is not None and (not isinstance(expected, dict) or expected.get("sha256") != ordinary))):
             raise ContextConflict("restoration receipt does not match the approved original")
         published = self.entry(target, "publication")
-        if ordinary != temporary and published.exists() and backend.capture(target)[0] == read_json(published):
+        check = self.parking(target) if temporary is None else target
+        if ordinary != temporary and published.exists() and backend.capture(check)[0] == read_json(published):
             raise ContextConflict("the exact test publication is still live after recorded restoration")
         return expected
 
@@ -253,8 +275,24 @@ class Journal:
         ordinary, temporary = self.rows[target]
         current, _ = backend.capture(target)
         if (current and current.get("sha256")) == ordinary:
+            if temporary is None and self.parking(target).exists():
+                raise ContextConflict("the parked original is retained because its live path is occupied")
             return baseline.get(str(target))
         publication = read_json(self.entry(target, "publication"))
+        if temporary is None:
+            if current is not None or publication.get("sha256") != ordinary:
+                raise ContextConflict("the parked path is occupied or its receipt does not match the original")
+            parked = self.parking(target)
+            authorize(target, "unpark", parked)
+            authority()
+            with backend.open(parked, move=True) as file:
+                if backend.read(file)[0] != publication:
+                    raise ContextConflict("the parked original no longer matches its publication")
+                backend.move(file, target)
+            restored, _ = backend.capture(target)
+            if (restored or {}).get("sha256") != ordinary:
+                raise ContextConflict("unparked file failed verification")
+            return restored
         if publication.get("sha256") != temporary:
             raise ContextConflict("publication does not match the approved temporary bytes")
         destination = self.archive(target) if ordinary is None else None

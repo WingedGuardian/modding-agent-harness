@@ -215,6 +215,30 @@ class TransactionCases(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "requires Windows NTFS")
 class WindowsOperations(unittest.TestCase):
+    def test_parked_original_never_replaces_an_independent_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            backend = WindowsPublisher()
+            target = root / "test-plugin"
+            target.write_bytes(b"ordinary")
+            original = backend.capture(target)[0]
+            journal = Journal(root / "journal", "owner", "park", {target: (original["sha256"], None)})
+            def observe():
+                return {str(target): row} if (row := backend.capture(target)[0]) else {}
+            baseline = observe()
+            journal.begin(backend, baseline)
+            journal.park(target, backend, baseline)
+            self.assertFalse(target.exists())
+            journal.prepare({}, observe)
+            target.write_bytes(b"outside change")
+            report = journal.restore(backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), report["conflicts"])
+            self.assertEqual(target.read_bytes(), b"outside change")
+            target.rename(root / "retained")
+            report = journal.restore(backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(report["conflicts"])
+            self.assertEqual(target.read_bytes(), b"ordinary")
+
     def test_windows_exclusivity_and_directory_ownership(self):
         backend = WindowsPublisher()
         with tempfile.TemporaryDirectory() as folder:
