@@ -55,6 +55,42 @@ class MemoryPublisher:
 
 
 class TransactionCases(unittest.TestCase):
+    def test_observation_only_context_fences_watched_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            backend = MemoryPublisher()
+            target = root / "input"
+            backend.revise(target, b"baseline")
+            journal = Journal(root / "journal", "owner", "run", {})
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            journal.begin(backend, baseline)
+            journal.prepare(baseline, observe)
+            journal.verify(observe)
+            backend.revise(target, b"independent")
+            with self.assertRaises(ContextConflict):
+                journal.verify(observe)
+            report = journal.restore(backend, observe, lambda: None, lambda *_: self.fail("unexpected mutation"))
+            self.assertEqual(report["preserved"], [str(target)])
+            self.assertEqual(backend.capture(target)[1], b"independent")
+
+    def test_an_inconsistent_restore_record_keeps_recovery_open(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "input"
+            backend = MemoryPublisher()
+            backend.revise(target, b"original")
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            journal = Journal(root / "journal", "owner", "run", {target: (sha256(b"original"), sha256(b"staged"))})
+            journal.begin(backend, baseline)
+            journal.publish(target, b"staged", backend, baseline)
+            journal.entry(target, "reverted").write_text(
+                json.dumps({"target": str(target), "expected": baseline[str(target)]}), encoding="ascii")
+            report = journal.restore(backend, observe, lambda: None, lambda *_: self.fail("unexpected mutation"))
+            self.assertIn(str(target), report["conflicts"])
+            self.assertFalse((journal.path / "restored.json").exists())
+
     def test_portable_contract_cases(self):
         for case in CASES["cases"]:
             with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as folder:

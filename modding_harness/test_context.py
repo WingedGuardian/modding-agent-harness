@@ -83,8 +83,6 @@ class Journal:
                 if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                     raise ContextConflict(f"invalid transaction digest for {target}")
             self.rows[target] = (before, after)
-        if not self.rows:
-            raise ContextConflict("the context has no planned publications")
         self.proof = {"version": 1, "owner": owner, "run": run, "paths": [
             {"target": str(target), "ordinary": hashes[0], "temporary": hashes[1]}
             for target, hashes in self.rows.items()
@@ -94,6 +92,8 @@ class Journal:
     def begin(self, backend, baseline):
         """Preserve the planned originals before the caller sets its active marker."""
         backend.require()
+        if not self.rows and not baseline:
+            raise ContextConflict("a test without publications needs watched inputs")
         self.path.mkdir()
         for target, (ordinary, _) in self.rows.items():
             recorded = baseline.get(str(target))
@@ -138,7 +138,7 @@ class Journal:
         if (expected and expected.get("sha256")) != ordinary:
             raise ContextConflict(f"ordinary digest changed: {target}")
         intent = self.entry(target, "intent")
-        durable.atomic_json(intent, {"target": str(target), "ordinary": ordinary, "temporary": temporary})
+        durable.atomic_json(intent, self._intent(target))
         opened = False
         try:
             with backend.open(target, write=True, create=ordinary is None) as file:
@@ -175,22 +175,63 @@ class Journal:
         if changed := difference(expected, current):
             raise ContextConflict(f"prepared test input changed: {changed[0]}")
 
+    def _intent(self, target):
+        ordinary, temporary = self.rows[target]
+        return {"target": str(target), "ordinary": ordinary, "temporary": temporary}
+
+    def _needs_restore(self, target):
+        intent = self.entry(target, "intent")
+        skipped = self.entry(target, "skipped")
+        published = self.entry(target, "publication")
+        if not intent.exists():
+            if any(path.exists() for path in (skipped, published, self.entry(target, "reverted"))):
+                raise ContextConflict("publication evidence has no matching intent")
+            return False
+        if read_json(intent) != self._intent(target):
+            raise ContextConflict("publication intent does not match the approved path and bytes")
+        if not skipped.exists():
+            return True
+        reason = "creation refused" if self.rows[target][0] is None else "drift before write"
+        if (read_json(skipped) != {"why": reason}
+                or published.exists() or self.entry(target, "reverted").exists()):
+            raise ContextConflict("a skipped write has inconsistent publication evidence")
+        return False
+
+    def _reverted(self, target, backend):
+        receipt = read_json(self.entry(target, "reverted"))
+        expected = receipt.get("expected")
+        ordinary, temporary = self.rows[target]
+        if (set(receipt) != {"target", "expected"} or receipt["target"] != str(target)
+                or (ordinary is None and expected is not None)
+                or (ordinary is not None and (not isinstance(expected, dict) or expected.get("sha256") != ordinary))):
+            raise ContextConflict("restoration receipt does not match the approved original")
+        published = self.entry(target, "publication")
+        if ordinary != temporary and published.exists() and backend.capture(target)[0] == read_json(published):
+            raise ContextConflict("the exact test publication is still live after recorded restoration")
+        return expected
+
     def restore(self, backend, observe, authority, authorize):
         """Recover proven changes independently and retain receipts on any conflict."""
         baseline = self.load()
         if (self.path / "restored.json").exists():
+            authority()
             result = self.read("restored")
-            if (result.get("run"), result.get("owner")) != (self.run, self.owner):
+            if (result.get("run"), result.get("owner")) != (self.run, self.owner) or result.get("conflicts") != {}:
                 raise ContextConflict("restoration proof is for another run")
+            for target in self.rows:
+                if self._needs_restore(target):
+                    self._reverted(target, backend)
             return result
         conflicts, completed = {}, {}
         for target in reversed(tuple(self.rows)):
             authority()
             reverted = self.entry(target, "reverted")
             try:
+                if not self._needs_restore(target):
+                    continue
                 if reverted.exists():
-                    completed[str(target)] = read_json(reverted)["expected"]
-                elif self.entry(target, "intent").exists() and not self.entry(target, "skipped").exists():
+                    completed[str(target)] = self._reverted(target, backend)
+                else:
                     current = self.restore_one(target, backend, baseline, authority, authorize)
                     durable.atomic_json(reverted, {"target": str(target), "expected": current})
                     completed[str(target)] = current
