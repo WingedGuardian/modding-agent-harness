@@ -214,16 +214,44 @@ class TransactionCases(unittest.TestCase):
                 Journal(root / "journal", "owner", "run", {root / "a": (sha256(b"a"), sha256(b"b"))},
                         reset=[root / "other"])
 
-    def test_torn_write_shapes(self):
-        from modding_harness.test_context import _torn_write
+    def test_own_write_shapes(self):
+        from modding_harness.test_context import _own_writes_only
         original, payload = b"0123456789", b"abcdef"
         for cut in range(len(payload) + 1):
-            self.assertTrue(_torn_write(original, payload, payload[:cut] + original[cut:]), cut)
-        self.assertTrue(_torn_write(original, payload, payload))                       # written and truncated
-        self.assertTrue(_torn_write(b"ab", b"xyzw", b"xyz"))                           # grew past the original
-        self.assertFalse(_torn_write(original, payload, b"abcXYZ6789"))               # someone else's bytes
-        self.assertFalse(_torn_write(original, payload, b"abc"))                      # shorter: not a cut-off write
-        self.assertFalse(_torn_write(b"ab", b"xyzw", b"xyq"))
+            self.assertTrue(_own_writes_only(original, payload, payload[:cut] + original[cut:]), cut)
+        self.assertTrue(_own_writes_only(original, payload, payload))                 # written and truncated
+        self.assertTrue(_own_writes_only(b"ab", b"xyzw", b"xyz"))                     # grew past the original
+        # N4: a restore of the original over a cut-off write, itself cut off: three runs
+        self.assertTrue(_own_writes_only(original, payload, original[:2] + payload[2:5] + original[5:]))
+        self.assertFalse(_own_writes_only(original, payload, b"abcXYZ6789"))         # someone else's bytes
+        self.assertFalse(_own_writes_only(original, payload, b"abc"))                # shorter than both: not ours
+        self.assertFalse(_own_writes_only(b"ab", b"xyzw", b"xyq"))
+
+    def test_a_cut_off_recovery_of_a_cut_off_write_is_finished_next_time(self):
+        """Round-2 N4: the publication was cut off, and so was the restore that recovered it; the next restore still
+        recognises only its own bytes and puts the original back."""
+        ordinary, staged = b"enabled: true; mode: 1234\n", b"enabled: false; mode: 98\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "settings.cfg"
+            backend = MemoryPublisher()
+            backend.revise(target, ordinary)
+            observe = lambda: {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            changes = {target: (sha256(ordinary), sha256(staged))}
+            journal = Journal(root / "journal", "owner", "run", changes)
+            journal.begin(backend, baseline)
+            backend.interrupt[target] = b"x" * 12                  # the test's write stops after 12 bytes
+            with self.assertRaises(OSError):
+                journal.publish(target, staged, backend, baseline)
+            backend.interrupt[target] = b"x" * 5                   # the recovering restore stops after 5 bytes
+            first = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertIn(str(target), first["conflicts"])
+            second = Journal(root / "journal", "owner", "run", changes).restore(
+                backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(second["conflicts"])
+            self.assertEqual(backend.capture(target)[1], ordinary)
 
     def test_an_interrupted_write_replaced_afterwards_is_kept(self):
         """An updater replaced the half-written file after the crash: its bytes are never overwritten with older ones."""

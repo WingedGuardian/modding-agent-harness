@@ -158,6 +158,25 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertIn("cannot be read", report["kept"][str(self.config)])
         self.assertIsNotNone(context.restored())
 
+    def test_a_sharing_violation_on_a_journal_copy_stays_retryable(self):
+        """Round 2: an antivirus scan holding the journal copy (WinError 32) is not a final refusal."""
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"true", b"false"))
+        context.seal()
+        busy = PermissionError(13, "in use by another process")
+        busy.winerror = 32
+        real = Path.read_bytes
+
+        def read(path):
+            if path.name == "0000.original":
+                raise busy
+            return real(path)
+        with mock.patch.object(Path, "read_bytes", read):
+            with self.assertRaises(DeclaredRetry):
+                context.restore()
+        self.assertIsNone(context.restored())
+        self.assertEqual(context.restore()["restored"], [str(self.config)])
+
     def test_give_up_records_a_persistent_os_error_as_kept(self):
         context = self.capture([self.config])
         self.config.write_bytes(YAML.replace(b"true", b"false"))
