@@ -35,7 +35,8 @@ processes. The file publisher still has to establish ownership of each change.
    lines the test changed return to the original and every other change
    stays. This works by line for any UTF-8 text (YAML, INI, XML, JSON) and
    needs the published bytes, which the journal keeps for each edited file.
-   Both sides changing the same or neighbouring lines, binary content, a
+   Edits on neighbouring lines merge. Both sides changing the same line, a
+   line inserted at the edge of the other side's change, binary content, a
    deletion, a same-byte replacement, a metadata-only change, a file the test
    created, missing proof or an uncertain partial write stays live for
    reconciliation and is reported. The report lists merged files separately.

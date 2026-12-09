@@ -122,7 +122,7 @@ class TransactionCases(unittest.TestCase):
                     self.assertEqual(again, report)
                 else:
                     self.assertEqual(backend.capture(target)[1], live)
-                    self.assertIn("same or neighbouring lines", report["conflicts"][str(target)])
+                    self.assertIn("same line as the test", report["conflicts"][str(target)])
                     self.assertEqual(report["merged"], [])
                     self.assertFalse((root / "journal/restored.json").exists())
 

@@ -22,12 +22,42 @@ class UndoTestEdits(unittest.TestCase):
         current = PUBLISHED.replace(b"enabled: false", b"enabled: maybe")
         self.assertIsNone(undo_test_edits(ORIGINAL, PUBLISHED, current))
 
-    def test_an_edit_touching_the_test_line_is_a_conflict(self):
-        # Adjacent hunks are refused: a line inserted right after the test's line may depend on it.
-        current = PUBLISHED.replace(b"enabled: false\n", b"enabled: false\nextra: 1\n")
-        self.assertIsNone(undo_test_edits(ORIGINAL, PUBLISHED, current))
+    def test_an_edit_on_the_neighbouring_line_is_merged(self):
+        # User ruling 2026-12-08: neighbours merge (flat key: value configs are line-independent).
         current = PUBLISHED.replace(b"cooldown: 60", b"cooldown: 30")
-        self.assertIsNone(undo_test_edits(ORIGINAL, PUBLISHED, current))
+        self.assertEqual(undo_test_edits(ORIGINAL, PUBLISHED, current),
+                         b"enabled: true\ncooldown: 30\nhistory: 35\ninline: false\n")
+        current = PUBLISHED.replace(b"cooldown: 60\n", b"")
+        self.assertEqual(undo_test_edits(ORIGINAL, PUBLISHED, current),
+                         b"enabled: true\nhistory: 35\ninline: false\n")
+
+    def test_a_three_line_file_edited_around_the_test_line_merges(self):
+        original = b"enabled: true\nperNPCCooldownSeconds: 60\neventHistoryCount: 35\n"
+        published = b"enabled: false\nperNPCCooldownSeconds: 60\neventHistoryCount: 35\n"
+        current = b"enabled: false\nperNPCCooldownSeconds: 45\neventHistoryCount: 20\n"
+        self.assertEqual(undo_test_edits(original, published, current),
+                         b"enabled: true\nperNPCCooldownSeconds: 45\neventHistoryCount: 20\n")
+
+    def test_an_insertion_at_the_edge_of_the_test_change_is_a_conflict(self):
+        # The order of the inserted line and the restored line would be a guess.
+        after = PUBLISHED.replace(b"enabled: false\n", b"enabled: false\nextra: 1\n")
+        before = b"extra: 1\n" + PUBLISHED
+        for current in (after, before):
+            self.assertIsNone(undo_test_edits(ORIGINAL, PUBLISHED, current))
+
+    def test_restoring_a_test_deleted_line_at_the_edge_of_another_edit_is_a_conflict(self):
+        original = b"a\nb\nc\n"
+        published = b"a\nc\n"                    # the test deleted b; undoing it re-inserts b
+        self.assertIsNone(undo_test_edits(original, published, b"A\nc\n"))
+        self.assertEqual(undo_test_edits(original, published, b"a\nc\nd\n"), b"a\nb\nc\nd\n")
+
+    def test_removing_a_test_inserted_line_merges_with_edits_around_it(self):
+        original = b"a\nb\nc\n"
+        published = b"a\ntest\nb\nc\n"          # the test inserted a line between a and b
+        self.assertEqual(undo_test_edits(original, published, b"A\ntest\nb\nc\n"), b"A\nb\nc\n")
+        # Another session inserting next to the test's line still refuses: the order would be a guess.
+        self.assertIsNone(undo_test_edits(original, published, b"a\ntest\nnew\nb\nc\n"))
+        self.assertEqual(undo_test_edits(original, published, b"a\ntest\nb\nC\n"), b"a\nb\nC\n")
 
     def test_unchanged_by_others_restores_the_original_exactly(self):
         self.assertEqual(undo_test_edits(ORIGINAL, PUBLISHED, PUBLISHED), ORIGINAL)
