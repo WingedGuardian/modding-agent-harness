@@ -1,7 +1,7 @@
 """Undo only a test's own line edits while keeping independent edits to the same file."""
 import unittest
 
-from modding_harness.text_merge import undo_test_edits
+from modding_harness.text_merge import is_text, undo_test_edits
 
 ORIGINAL = b"enabled: true\ncooldown: 60\nhistory: 35\ninline: false\n"
 PUBLISHED = b"enabled: false\ncooldown: 60\nhistory: 35\ninline: false\n"   # the test turned it off
@@ -46,6 +46,11 @@ class UndoTestEdits(unittest.TestCase):
 
     def test_binary_content_is_never_merged(self):
         self.assertIsNone(undo_test_edits(b"a\x00\n1\n2\n3\n", b"b\x00\n1\n2\n3\n", b"b\x00\n1\n2\n4\n"))
+
+    def test_is_text_names_what_can_be_merged(self):
+        self.assertTrue(is_text(b"a: 1\n"))
+        self.assertFalse(is_text(b"MZ\x00\x01"))
+        self.assertFalse(is_text(b"\xff\xfe"))
 
     def test_text_that_is_not_utf8_is_never_merged(self):
         self.assertIsNone(undo_test_edits(b"\xff\n1\n2\n3\n", b"\xfe\n1\n2\n3\n", b"\xfe\n1\n2\n4\n"))

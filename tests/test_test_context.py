@@ -129,17 +129,19 @@ class TransactionCases(unittest.TestCase):
     def test_merge_refuses_a_created_file_and_a_damaged_retained_copy(self):
         ordinary = b"a\nb\nc\nd\n"
         staged = b"A\nb\nc\nd\n"
-        for name in ("created file", "damaged copy"):
+        for name in ("created file", "damaged copy", "binary"):
             with self.subTest(name), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder).resolve()
                 target = root / "file.yaml"
                 backend = MemoryPublisher()
-                if name == "damaged copy":
+                if name == "binary":
+                    ordinary, staged = b"MZ\x00a\nb\nc\nd\n", b"MZ\x00A\nb\nc\nd\n"
+                if name != "created file":
                     backend.revise(target, ordinary)
                 def observe():
                     return {str(target): backend.capture(target)[0]} if target in backend.rows else {}
                 baseline = observe()
-                changes = {target: (sha256(ordinary) if name == "damaged copy" else None, sha256(staged))}
+                changes = {target: (None if name == "created file" else sha256(ordinary), sha256(staged))}
                 journal = Journal(root / "journal", "owner", "run", changes)
                 journal.begin(backend, baseline)
                 journal.publish(target, staged, backend, baseline)
@@ -149,7 +151,8 @@ class TransactionCases(unittest.TestCase):
                     journal.entry(target, "published").write_bytes(staged + b"tampered")
                 report = journal.restore(backend, observe, lambda: None, lambda *_: None)
                 self.assertEqual(backend.capture(target)[1], live)
-                expected = "no longer match" if name == "created file" else "retained test publication"
+                expected = {"created file": "no longer match", "damaged copy": "retained test publication",
+                            "binary": "not line-mergeable"}[name]
                 self.assertIn(expected, report["conflicts"][str(target)])
 
     def test_portable_contract_cases(self):
