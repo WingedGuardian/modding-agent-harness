@@ -30,8 +30,16 @@ processes. The file publisher still has to establish ownership of each change.
    and the publication. If it already has the original state, leave it
    alone. Otherwise perform the comparison and mutation under the same
    platform-qualified operation. A recreated same-byte file is a different
-   identity. A third version, overlapping edit, missing proof or uncertain
-   partial write stays live for reconciliation. Continue independent proven
+   identity. When someone else changed the content of a file the test
+   edited, undo only the test's own lines (`text_merge.undo_test_edits`):
+   lines the test changed return to the original and every other change
+   stays. This works by line for any UTF-8 text (YAML, INI, XML, JSON) and
+   needs the published bytes, which the journal keeps for each edited file.
+   Both sides changing the same or neighbouring lines, binary content, a
+   deletion, a same-byte replacement, a metadata-only change, a file the test
+   created, missing proof or an uncertain partial write stays live for
+   reconciliation and is reported. The report lists merged files separately.
+   Continue independent proven
    cleanup and record any unrelated creations, edits, removals, renames and
    metadata changes. The same rule applies to staging and cleanup.
 6. Record verified completion before clearing the marker and releasing

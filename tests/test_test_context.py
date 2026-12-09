@@ -91,6 +91,67 @@ class TransactionCases(unittest.TestCase):
             self.assertIn(str(target), report["conflicts"])
             self.assertFalse((journal.path / "restored.json").exists())
 
+    def test_a_same_file_edit_on_other_lines_keeps_it_and_undoes_only_the_test(self):
+        ordinary = b"enabled: true\ncooldown: 60\nhistory: 35\ninline: false\n"
+        staged = b"enabled: false\ncooldown: 60\nhistory: 35\ninline: false\n"
+        for name, edit, merges in (("other line", (b"history: 35", b"history: 50"), True),
+                                   ("same line", (b"enabled: false", b"enabled: maybe"), False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                target = root / "NpcThoughts.yaml"
+                backend = MemoryPublisher()
+                backend.revise(target, ordinary)
+                def observe():
+                    return {str(target): backend.capture(target)[0]}
+                baseline = observe()
+                changes = {target: (sha256(ordinary), sha256(staged))}
+                journal = Journal(root / "journal", "owner", "run", changes)
+                journal.begin(backend, baseline)
+                journal.publish(target, staged, backend, baseline)
+                live = staged.replace(*edit)
+                backend.revise(target, live)          # another session edits the file mid-run
+                report = Journal(root / "journal", "owner", "run", changes).restore(
+                    backend, observe, lambda: None, lambda *_: None)
+                if merges:
+                    self.assertEqual(backend.capture(target)[1], ordinary.replace(b"history: 35", b"history: 50"))
+                    self.assertEqual(report["merged"], [str(target)])
+                    self.assertFalse(report["conflicts"])
+                    self.assertTrue((root / "journal/restored.json").is_file())
+                    again = Journal(root / "journal", "owner", "run", changes).restore(
+                        backend, observe, lambda: None, lambda *_: self.fail("restored twice"))
+                    self.assertEqual(again, report)
+                else:
+                    self.assertEqual(backend.capture(target)[1], live)
+                    self.assertIn("same or neighbouring lines", report["conflicts"][str(target)])
+                    self.assertEqual(report["merged"], [])
+                    self.assertFalse((root / "journal/restored.json").exists())
+
+    def test_merge_refuses_a_created_file_and_a_damaged_retained_copy(self):
+        ordinary = b"a\nb\nc\nd\n"
+        staged = b"A\nb\nc\nd\n"
+        for name in ("created file", "damaged copy"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                target = root / "file.yaml"
+                backend = MemoryPublisher()
+                if name == "damaged copy":
+                    backend.revise(target, ordinary)
+                def observe():
+                    return {str(target): backend.capture(target)[0]} if target in backend.rows else {}
+                baseline = observe()
+                changes = {target: (sha256(ordinary) if name == "damaged copy" else None, sha256(staged))}
+                journal = Journal(root / "journal", "owner", "run", changes)
+                journal.begin(backend, baseline)
+                journal.publish(target, staged, backend, baseline)
+                live = staged.replace(b"d\n", b"D\n")
+                backend.revise(target, live)
+                if name == "damaged copy":
+                    journal.entry(target, "published").write_bytes(staged + b"tampered")
+                report = journal.restore(backend, observe, lambda: None, lambda *_: None)
+                self.assertEqual(backend.capture(target)[1], live)
+                expected = "no longer match" if name == "created file" else "retained test publication"
+                self.assertIn(expected, report["conflicts"][str(target)])
+
     def test_portable_contract_cases(self):
         for case in CASES["cases"]:
             with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as folder:
@@ -238,6 +299,29 @@ class WindowsOperations(unittest.TestCase):
             report = journal.restore(backend, observe, lambda: None, lambda *_: None)
             self.assertFalse(report["conflicts"])
             self.assertEqual(target.read_bytes(), b"ordinary")
+
+    def test_a_same_file_edit_merges_on_real_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            backend = WindowsPublisher()
+            target = root / "SkyrimNet.yaml"
+            ordinary = b"a: 1\r\nb: 2\r\nc: 3\r\nd: 4\r\n"
+            staged = b"a: 9\r\nb: 2\r\nc: 3\r\nd: 4\r\n"
+            target.write_bytes(ordinary)
+            def observe():
+                return {str(target): backend.capture(target)[0]}
+            baseline = observe()
+            changes = {target: (sha256(ordinary), sha256(staged))}
+            journal = Journal(root / "journal", "owner", "run", changes)
+            journal.begin(backend, baseline)
+            journal.publish(target, staged, backend, baseline)
+            # An editor saving through a temporary file gives the path a new file identity.
+            (root / "editor.tmp").write_bytes(staged.replace(b"d: 4", b"d: 5"))
+            os.replace(root / "editor.tmp", target)
+            report = journal.restore(backend, observe, lambda: None, lambda *_: None)
+            self.assertFalse(report["conflicts"])
+            self.assertEqual(report["merged"], [str(target)])
+            self.assertEqual(target.read_bytes(), b"a: 1\r\nb: 2\r\nc: 3\r\nd: 5\r\n")
 
     def test_windows_exclusivity_and_directory_ownership(self):
         backend = WindowsPublisher()
