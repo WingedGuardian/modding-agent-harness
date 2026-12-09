@@ -155,6 +155,7 @@ class GameFiles(unittest.TestCase):
         self.assertEqual(self.settings.read_bytes(), b"model: a\ntemperature: 0.7\n")
         self.assertEqual(report["reset"], [str(self.settings)])
         self.assertEqual((self.root / "journal/0000.after-run").read_bytes(), live)
+        self.assertEqual(report["after_run"], {str(self.settings): str(self.root / "journal/0000.after-run")})
 
     def test_an_untouched_game_file_stays_and_a_created_one_is_removed(self):
         created = self.root / "SkyrimNet/config/new.yaml"
@@ -164,6 +165,7 @@ class GameFiles(unittest.TestCase):
         report = context.restore()
         self.assertEqual(report["unchanged"], [str(self.settings)])
         self.assertFalse(created.exists())
+        self.assertEqual(list(report["after_run"]), [str(created)])
         self.assertEqual((self.root / "journal/0001.after-run").read_bytes(), b"made during the run\n")
 
     def test_test_files_and_game_files_are_handled_each_their_own_way(self):
