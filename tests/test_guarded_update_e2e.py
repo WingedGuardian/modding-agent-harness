@@ -475,13 +475,13 @@ class VendoringTests(unittest.TestCase):
             vendored = {p.name for p in (target / "tools/modding_harness").glob("*.py")}
             on_disk = {p.name for p in (HERE / "modding_harness").glob("*.py")}
             self.assertEqual(sorted(on_disk - vendored), [], "a module is not in the vendored set (commit it)")
-            for name in ("update_review.py", "guarded_update.py"):
+            for name in ("update_review.py", "guarded_update.py", "test_context.py", "context_windows.py"):
                 self.assertIn(name, vendored)
             check = subprocess.run([sys.executable, str(HERE / "scripts/vendor.py"), "--check", str(target)],
                                    capture_output=True, text=True, stdin=subprocess.DEVNULL, creationflags=flags)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
-                     "from modding_harness import guarded_update, update_review; "
+                     "from modding_harness import context_windows, guarded_update, test_context, update_review; "
                      "print('ok')")
             imported = subprocess.run([sys.executable, "-I", "-c", probe, str(target / "tools")], capture_output=True,
                                       text=True, stdin=subprocess.DEVNULL, creationflags=flags)

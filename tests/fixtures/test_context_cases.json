@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "baseline": {
+    "settings/config": "ordinary",
+    "mods/example/edited": "author version one",
+    "mods/example/deleted": "present initially",
+    "mods/example/renamed": "before rename",
+    "mods/example/metadata": "same bytes"
+  },
+  "stage": {
+    "settings/config": "temporary",
+    "mods/example/fixture": "test fixture"
+  },
+  "cases": [
+    {
+      "id": "foreign-owner-before-capture",
+      "at": "before_capture",
+      "event": "the game is cold and another owner holds a slot",
+      "actions": [{"op": "claim_slot", "owner": "foreign"}],
+      "expect": ["refuse_prepare", "preserve_live_paths", "preserve_foreign_claim"]
+    },
+    {
+      "id": "pre-existing-fixture",
+      "at": "before_capture",
+      "event": "a planned creation path already contains a file",
+      "actions": [{"op": "create", "path": "mods/example/fixture", "text": "external fixture"}],
+      "expect": ["refuse_prepare", "preserve_live_paths"]
+    },
+    {
+      "id": "incomplete-prior-run",
+      "at": "before_capture",
+      "event": "an unfinished journal or active marker remains after the prior claim is free",
+      "actions": [{"op": "leave_prior_marker", "run": "prior", "owner": "prior", "phase": "publishing"}],
+      "expect": ["refuse_prepare", "retain_recovery_evidence"]
+    },
+    {
+      "id": "baseline-edited",
+      "at": "before_capture",
+      "event": "a setting to be staged differs from its expected ordinary value",
+      "actions": [{"op": "edit", "path": "settings/config", "text": "outside version"}],
+      "expect": ["refuse_prepare", "preserve_live_paths"]
+    },
+    {
+      "id": "ordinary-edit-before-staging",
+      "at": "stage_write_boundary",
+      "event": "a planned replacement file changes since baseline capture",
+      "actions": [{"op": "edit", "path": "settings/config", "text": "changed after capture"}],
+      "expect": ["refuse_stage", "preserve_live_paths", "restore_other_proven_paths"]
+    },
+    {
+      "id": "drift-before-launch",
+      "at": "before_launch",
+      "event": "a watched file is edited after preparation",
+      "actions": [{"op": "edit", "path": "mods/example/edited", "text": "changed after staging"}],
+      "expect": ["refuse_launch", "preserve_live_paths", "restore_other_proven_paths"]
+    },
+    {
+      "id": "stale-launch-marker",
+      "at": "before_launch",
+      "event": "the marker or queue turn identifies another run",
+      "actions": [{"op": "change_marker", "run": "different", "owner": "different"}],
+      "expect": ["refuse_launch", "preserve_live_paths", "retain_recovery_evidence"]
+    },
+    {
+      "id": "unowned-in-run-drift",
+      "at": "while_running",
+      "event": "unowned files are edited, removed and renamed, a directory is added, and file metadata changes",
+      "actions": [
+        {"op": "edit", "path": "mods/example/edited", "text": "author version two"},
+        {"op": "remove", "path": "mods/example/deleted"},
+        {"op": "rename", "path": "mods/example/renamed", "to": "mods/example/new-name"},
+        {"op": "mkdir", "path": "mods/example/external"},
+        {"op": "create", "path": "mods/example/external/file", "text": "external addition"},
+        {"op": "change_metadata", "path": "mods/example/metadata"}
+      ],
+      "expect": ["preserve_live_paths", "record_net_drift", "restore_other_proven_paths"]
+    },
+    {
+      "id": "same-byte-replacement",
+      "at": "restore_write_boundary",
+      "event": "a different file identity has the exact staged bytes",
+      "actions": [{"op": "replace", "path": "settings/config", "text": "temporary"}],
+      "expect": ["preserve_live_paths", "retain_recovery_evidence", "restore_other_proven_paths"]
+    },
+    {
+      "id": "same-file-edit",
+      "at": "restore_write_boundary",
+      "event": "the staged file keeps its identity and is edited to a third version",
+      "actions": [{"op": "edit", "path": "settings/config", "text": "third version"}],
+      "expect": ["preserve_live_paths", "retain_recovery_evidence", "restore_other_proven_paths"]
+    },
+    {
+      "id": "owned-file-deleted",
+      "at": "restore_write_boundary",
+      "event": "an independent writer removes a file the test staged as a replacement",
+      "actions": [{"op": "remove", "path": "settings/config"}],
+      "expect": ["preserve_live_paths", "retain_recovery_evidence", "restore_other_proven_paths"]
+    },
+    {
+      "id": "owned-metadata-change",
+      "at": "restore_write_boundary",
+      "event": "an independent writer changes metadata on the file with staged bytes",
+      "actions": [{"op": "change_metadata", "path": "settings/config"}],
+      "expect": ["preserve_live_paths", "retain_recovery_evidence", "restore_other_proven_paths"]
+    },
+    {
+      "id": "interrupted-publication",
+      "at": "stage_write_boundary",
+      "event": "a partial write reaches the path and the publication receipt is missing",
+      "actions": [{"op": "interrupt_publish", "path": "settings/config", "text": "part"}],
+      "expect": ["refuse_launch", "restore_interrupted_original"]
+    },
+    {
+      "id": "retry-after-restore",
+      "at": "after_verified_restore",
+      "event": "a new ordinary version appears before the final bookkeeping is retried",
+      "actions": [{"op": "edit", "path": "settings/config", "text": "later independent change"}],
+      "expect": ["preserve_live_paths", "finish_bookkeeping"]
+    }
+  ]
+}
