@@ -1,4 +1,6 @@
 """Declared-files backup and restore for any test runner the launch queue serves."""
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,6 +129,17 @@ class DeclaredFilesCases(unittest.TestCase):
         self.capture([self.config])
         with self.assertRaises(FileExistsError):              # one journal per run, never reused
             self.capture([self.config])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_a_restore_keeps_the_files_permissions(self):
+        """PR #45 review: a restore replaces content only; the live file's mode survives (not the umask's)."""
+        context = self.capture([self.config])
+        self.config.write_bytes(YAML.replace(b"true", b"false"))
+        os.chmod(self.config, 0o600)
+        context.seal()
+        context.restore()
+        self.assertEqual(self.config.read_bytes(), YAML)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
 
     def test_a_restored_run_cannot_be_sealed(self):
         context = self.capture([self.config])
