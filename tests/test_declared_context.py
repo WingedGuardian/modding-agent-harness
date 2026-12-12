@@ -75,6 +75,51 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertEqual(self.plugin.read_bytes(), b"MZ\x00updated by someone else")
         self.assertIn("not line-mergeable", report["kept"][str(self.plugin)])
 
+    def test_oversized_concurrent_edit_is_kept_without_loading_the_payload(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+        context.seal()
+        live = YAML + b"note: " + b"x" * 128
+        self.config.write_bytes(live)
+        with mock.patch.object(declared_context, "MAX_MERGE_BYTES", 128):
+            report = context.restore()
+        self.assertIn("text merge size limit", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), live)
+        self.assertEqual((self.root / "journal/0000.original").read_bytes(), YAML)
+        self.assertEqual((self.root / "journal/0000.published").read_bytes(), b"test")
+
+    def test_failed_copy_during_seal_leaves_no_partial_copy_and_can_be_retried(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+
+        def partial_copy(source, part):
+            part.write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with mock.patch.object(declared_context.durable, "copy_verified", partial_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                context.seal()
+        self.assertEqual({p.name for p in context.folder.iterdir()}, {"manifest.json", "0000.original"})
+        context.seal()
+        self.assertEqual(context.restore()["restored"], [str(self.config)])
+        self.assertEqual(self.config.read_bytes(), YAML)
+
+    def test_backup_changed_during_restore_is_never_installed(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+        context.seal()
+        copy_verified = declared_context.durable.copy_verified
+
+        def changed_copy(source, part):
+            source.write_bytes(b"damaged")
+            return copy_verified(source, part)
+
+        with mock.patch.object(declared_context.durable, "copy_verified", changed_copy):
+            report = context.restore()
+        self.assertIn("changed while being preserved", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), b"test")
+        self.assertEqual(list(self.config.parent.glob(".*.restore-*")), [])
+
     def test_untouched_files_are_left_alone(self):
         context = self.capture()
         context.seal()
@@ -178,13 +223,13 @@ class DeclaredFilesCases(unittest.TestCase):
         context.seal()
         busy = PermissionError(13, "in use by another process")
         busy.winerror = 32
-        real = Path.read_bytes
+        real = declared_context.durable.digest
 
         def read(path):
             if path.name == "0000.original":
                 raise busy
             return real(path)
-        with mock.patch.object(Path, "read_bytes", read):
+        with mock.patch.object(declared_context.durable, "digest", read):
             with self.assertRaises(DeclaredRetry):
                 context.restore()
         self.assertIsNone(context.restored())
