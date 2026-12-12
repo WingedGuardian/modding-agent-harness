@@ -104,6 +104,48 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertEqual(context.restore()["restored"], [str(self.config)])
         self.assertEqual(self.config.read_bytes(), YAML)
 
+    def test_growing_source_cannot_extend_the_copy(self):
+        source = self.config
+        target = self.root / "partial"
+        starting_size = source.stat().st_size
+        identity = declared_context.durable.identity
+
+        def grow_after_stat(path):
+            before = identity(path)
+            with source.open("ab") as stream:
+                stream.write(b"late append")
+            return before
+
+        with mock.patch.object(declared_context.durable, "identity", grow_after_stat):
+            with self.assertRaisesRegex(OSError, "file grew"):
+                declared_context.durable.copy_verified(source, target)
+        self.assertEqual(target.stat().st_size, starting_size)
+
+    def test_same_size_live_edit_during_the_final_hash_is_kept(self):
+        context = self.capture([self.config])
+        candidate = b"t" * (declared_context.durable.CHUNK + 1)
+        self.config.write_bytes(candidate)
+        context.seal()
+        chunks = declared_context.durable._chunks
+        reads = 0
+
+        def change_already_hashed_prefix(stream, size, deadline):
+            nonlocal reads
+            if Path(stream.name) == self.config:
+                reads += 1
+            for index, block in enumerate(chunks(stream, size, deadline)):
+                yield block
+                if Path(stream.name) == self.config and reads == 2 and index == 0:
+                    with self.config.open("r+b") as live:
+                        live.write(b"x")
+                    info = self.config.stat()
+                    os.utime(self.config, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000000))
+
+        with mock.patch.object(declared_context.durable, "_chunks", change_already_hashed_prefix):
+            report = context.restore()
+        self.assertIn("changed while being checked", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), b"x" + candidate[1:])
+
     def test_backup_changed_during_restore_is_never_installed(self):
         context = self.capture([self.config])
         self.config.write_bytes(b"test")

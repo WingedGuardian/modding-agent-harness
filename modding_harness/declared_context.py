@@ -87,7 +87,15 @@ def _regular(path):
 
 
 def _digest(path):
-    return None if _regular(path) is None else durable.digest(path)
+    before = _regular(path)
+    if before is None:
+        return None
+    value = durable.digest(path)
+    after = _regular(path)
+    if (after is None or not os.path.samestat(before, after) or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+        raise DeclaredConflict(f"changed while being checked: {path}")
+    return value
 
 
 def _copy(source, part, expected):
