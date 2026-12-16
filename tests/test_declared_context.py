@@ -75,6 +75,93 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertEqual(self.plugin.read_bytes(), b"MZ\x00updated by someone else")
         self.assertIn("not line-mergeable", report["kept"][str(self.plugin)])
 
+    def test_oversized_concurrent_edit_is_kept_without_loading_the_payload(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+        context.seal()
+        live = YAML + b"note: " + b"x" * 128
+        self.config.write_bytes(live)
+        with mock.patch.object(declared_context, "MAX_MERGE_BYTES", 128):
+            report = context.restore()
+        self.assertIn("text merge size limit", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), live)
+        self.assertEqual((self.root / "journal/0000.original").read_bytes(), YAML)
+        self.assertEqual((self.root / "journal/0000.published").read_bytes(), b"test")
+
+    def test_failed_copy_during_seal_leaves_no_partial_copy_and_can_be_retried(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+
+        def partial_copy(source, part):
+            part.write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with mock.patch.object(declared_context.durable, "copy_verified", partial_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                context.seal()
+        self.assertEqual({p.name for p in context.folder.iterdir()}, {"manifest.json", "0000.original"})
+        context.seal()
+        self.assertEqual(context.restore()["restored"], [str(self.config)])
+        self.assertEqual(self.config.read_bytes(), YAML)
+
+    def test_growing_source_cannot_extend_the_copy(self):
+        source = self.config
+        target = self.root / "partial"
+        starting_size = source.stat().st_size
+        identity = declared_context.durable.identity
+
+        def grow_after_stat(path):
+            before = identity(path)
+            with source.open("ab") as stream:
+                stream.write(b"late append")
+            return before
+
+        with mock.patch.object(declared_context.durable, "identity", grow_after_stat):
+            with self.assertRaisesRegex(OSError, "file grew"):
+                declared_context.durable.copy_verified(source, target)
+        self.assertEqual(target.stat().st_size, starting_size)
+
+    def test_same_size_live_edit_during_the_final_hash_is_kept(self):
+        context = self.capture([self.config])
+        candidate = b"t" * (declared_context.durable.CHUNK + 1)
+        self.config.write_bytes(candidate)
+        context.seal()
+        chunks = declared_context.durable._chunks
+        reads = 0
+
+        def change_already_hashed_prefix(stream, size, deadline):
+            nonlocal reads
+            if Path(stream.name) == self.config:
+                reads += 1
+            for index, block in enumerate(chunks(stream, size, deadline)):
+                yield block
+                if Path(stream.name) == self.config and reads == 2 and index == 0:
+                    with self.config.open("r+b") as live:
+                        live.write(b"x")
+                    info = self.config.stat()
+                    os.utime(self.config, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000000))
+
+        with mock.patch.object(declared_context.durable, "_chunks", change_already_hashed_prefix):
+            report = context.restore()
+        self.assertIn("changed while being checked", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), b"x" + candidate[1:])
+
+    def test_backup_changed_during_restore_is_never_installed(self):
+        context = self.capture([self.config])
+        self.config.write_bytes(b"test")
+        context.seal()
+        copy_verified = declared_context.durable.copy_verified
+
+        def changed_copy(source, part):
+            source.write_bytes(b"damaged")
+            return copy_verified(source, part)
+
+        with mock.patch.object(declared_context.durable, "copy_verified", changed_copy):
+            report = context.restore()
+        self.assertIn("changed while being preserved", report["kept"][str(self.config)])
+        self.assertEqual(self.config.read_bytes(), b"test")
+        self.assertEqual(list(self.config.parent.glob(".*.restore-*")), [])
+
     def test_untouched_files_are_left_alone(self):
         context = self.capture()
         context.seal()
@@ -178,13 +265,13 @@ class DeclaredFilesCases(unittest.TestCase):
         context.seal()
         busy = PermissionError(13, "in use by another process")
         busy.winerror = 32
-        real = Path.read_bytes
+        real = declared_context.durable.digest
 
         def read(path):
             if path.name == "0000.original":
                 raise busy
             return real(path)
-        with mock.patch.object(Path, "read_bytes", read):
+        with mock.patch.object(declared_context.durable, "digest", read):
             with self.assertRaises(DeclaredRetry):
                 context.restore()
         self.assertIsNone(context.restored())

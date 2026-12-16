@@ -48,15 +48,27 @@ def sync_dir(path):
     return True
 
 
+def _chunks(stream, size, deadline):
+    """Read exactly the starting size and check EOF, without chasing a growing file."""
+    remaining = size
+    while remaining:
+        check_deadline(deadline)
+        block = stream.read(min(CHUNK, remaining))
+        if not block:
+            raise OSError(f"file shrank during preservation: {stream.name}")
+        remaining -= len(block)
+        yield block
+    check_deadline(deadline)
+    if stream.read(1):
+        raise OSError(f"file grew during preservation: {stream.name}")
+
+
 def digest(path, deadline=None):
     value = hashlib.sha256()
     with open(path, "rb") as stream:
-        while True:
-            check_deadline(deadline)
-            block = stream.read(CHUNK)
-            if not block:
-                return value.hexdigest()
+        for block in _chunks(stream, os.fstat(stream.fileno()).st_size, deadline):
             value.update(block)
+    return value.hexdigest()
 
 
 def identity(path):
@@ -72,24 +84,18 @@ def copy_verified(source, target, deadline=None):
     """
     before = identity(source)
     h = hashlib.sha256()
-    count = 0
     with open(source, "rb") as incoming, open(target, "xb") as outgoing:
-        while True:
-            check_deadline(deadline)
-            block = incoming.read(CHUNK)
-            if not block:
-                break
+        for block in _chunks(incoming, before[2], deadline):
             outgoing.write(block)
-            count += len(block)
             h.update(block)
         outgoing.flush()
         os.fsync(outgoing.fileno())
     value = h.hexdigest()
-    if count != before[2] or digest(target, deadline) != value:
+    if digest(target, deadline) != value:
         raise OSError("stored copy failed size/hash verification")
     if identity(source) != before or digest(source, deadline) != value or identity(source) != before:
         raise OSError("source changed during preservation")
-    return {"sha256": value, "size": count, "identity": list(before)}
+    return {"sha256": value, "size": before[2], "identity": list(before)}
 
 
 def publish_new(candidate, target):
