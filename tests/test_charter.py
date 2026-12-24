@@ -231,5 +231,40 @@ class OpusReviewTests(unittest.TestCase):
             self.assertEqual((Path(folder) / charter.DIR / ".gitignore").read_bytes(), b"*\n")
 
 
+class MailboxNoticeTests(unittest.TestCase):
+    """The per-prompt hook also says when this session has unread agent-mailbox messages (modding_harness.mailbox)."""
+
+    def setUp(self):
+        from modding_harness import mailbox
+        self.mailbox = mailbox
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"MODDING_HARNESS_MAILBOX_DIR": str(Path(self._tmp.name) / "mb")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        box = mailbox.Mailbox()
+        self.me = box.join("claude-skyrim", host="claude", project="w",
+                           host_process=mailbox.process_identity(os.getpid()))
+        self.other = box.join("codex-souls", host="codex", project="w")
+        self.addCleanup(self.me.close)
+        self.addCleanup(self.other.close)
+
+    def test_the_prompt_output_names_unread_mail_for_this_session(self):
+        self.other.send("claude-skyrim", "build done")
+        with tempfile.TemporaryDirectory() as folder:
+            text = charter.prompt(prompt("s1", "hello"), folder)
+        self.assertIn("MAILBOX: 1 unread message for you (claude-skyrim) from codex-souls", text)
+
+    def test_no_mail_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(charter.prompt(prompt("s1", "hello"), folder), "")
+
+    def test_a_failing_mailbox_never_fails_the_prompt(self):
+        self.other.send("claude-skyrim", "build done")
+        with mock.patch.object(self.mailbox.Mailbox, "notice", side_effect=RuntimeError("boom")):
+            with tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(charter.prompt(prompt("s1", "hello"), folder), "")
+
+
 if __name__ == "__main__":
     unittest.main()
