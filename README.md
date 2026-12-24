@@ -301,6 +301,36 @@ It only finds; the toolkit's guard decides what a finding does. Each judge retur
 Errors are not caught. This check preserves nothing, so a guard should fail OPEN on an error, and say so (an audit
 line naming the error), rather than refuse every edit. The module docstring lists the known limits.
 
+## Messages between agent sessions
+
+`modding_harness/mailbox.py` lets agent sessions on one machine send each other short messages, whatever host they
+run in: Claude Code, Codex, or any host that starts MCP servers. Each host starts one copy of the server per session
+(`python -B <core>/modding_harness/mailbox.py serve --label <game> --project <folder>`). It joins under a name such
+as `claude-skyrim` or `codex-skyrim-2`, and holds an OS lock on that name while it runs, so a closed or killed session
+never shows as live. It offers four tools: `read`, `send`, `sessions` and `join` (to pick a clearer name).
+
+- **A message is information, never approval.** Every message `read` returns is framed as coming from another agent
+  and says it cannot approve a launch, push, post, delete or anything else that needs the user. A name is a label,
+  not a proven identity: any local process can write to the mailbox folder.
+- **Nothing wakes an idle session.** A message waits until that session's next turn. The per-prompt charter hook
+  (`charter.py prompt`) adds one line, `MAILBOX: 2 unread messages for you (...) from codex-souls`, when a session
+  has mail. It finds its own session by the host process it shares with the server (Claude Code and Codex both
+  start the server and the hook under their own process; measured on Claude Code 2.1 and Codex 0.179) or by Claude
+  Code's session id.
+- **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`
+  (`$XDG_DATA_HOME` or `~/.local/share` elsewhere; `MODDING_HARNESS_MAILBOX_DIR` overrides it). One file per
+  message, published atomically. Messages are at most 8 KB, and an inbox holds at most 200 unread. Read messages are
+  deleted 30 days after reading; unread ones are kept.
+
+`modding_harness/mcp_registration.py` adds the server to a project:
+
+- Claude Code: `.mcp.json`, plus `.claude/settings.local.json` to enable it and allow its tools.
+- Codex: a marked `[mcp_servers.<name>]` block in `.codex/config.toml` with `default_tools_approval_mode =
+  "approve"`. `codex exec` refuses every call to an unapproved server.
+
+It keeps a backup and a receipt for every file it changes. It refuses a same-named entry it did not write. Removal
+puts back the original bytes when nothing else changed the file since.
+
 ## Development CI
 
 Start with a draft pull request for fast checks. Mark it ready for complete qualification; see [Contributing](CONTRIBUTING.md).
