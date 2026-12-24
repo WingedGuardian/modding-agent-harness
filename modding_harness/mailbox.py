@@ -349,13 +349,17 @@ class Mailbox:
         folder = self.base / "inbox" / name
         return sum(1 for _ in folder.glob("*.json")) if folder.is_dir() else 0
 
-    def _mark(self, name) -> None:
-        """pending/<name> exists while the inbox holds mail. Unlink first, then recount: a delivery that lands in
-        between sets the marker again instead of losing it."""
+    def _mark(self, name, live=None) -> None:
+        """pending/<name> exists while a LIVE session holds the name and its inbox holds unread mail. Every prompt
+        hook lists that folder without starting Python, so mail left for a session that ended must not keep a marker
+        (every prompt on the machine would take the slow path until someone joined under that name); joining the
+        name sets it again. Unlink first, then recount: a delivery or join that lands in between sets the marker
+        again instead of losing it. `live`: the caller already knows (it holds the name's lock)."""
         marker = self._dir("pending") / name
-        if not self.unread(name):
+        wanted = lambda: bool(self.unread(name)) and (self.live(name) if live is None else live)   # noqa: E731
+        if not wanted():
             marker.unlink(missing_ok=True)
-        if self.unread(name):
+        if wanted():
             try:
                 with open(marker, "x"):
                     pass
@@ -441,6 +445,10 @@ class Mailbox:
         mail). Disposable by declaration at creation (README.txt); unread mail is never deleted."""
         now = time.time() if now is None else now
         removed = 0
+        pending = self.base / "pending"
+        for marker in list(pending.iterdir()) if pending.is_dir() else ():
+            if NAME_RE.match(marker.name) and not self.live(marker.name):
+                self._mark(marker.name)
         read = self.base / "read"
         for path in read.rglob("*.json") if read.is_dir() else ():
             try:
@@ -477,6 +485,9 @@ class Mailbox:
         order = {(p.get("pid"), p.get("start")): i for i, p in enumerate(ancestors or ()) if isinstance(p, dict)}
         best, found = None, []
         for name in names:
+            if not self.live(name):
+                self._mark(name)                            # its session ended unread: stop the hooks' slow path
+                continue
             rec = self.record(name) or {}
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else None
             host = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
@@ -528,10 +539,13 @@ class Session:
         except BaseException:
             stack.__exit__(None, None, None)
             raise
-        old = self._lock
+        old, old_name = self._lock, self.name
         self._lock, self.name, self._meta = stack, name, dict(meta, about=about)
         if old is not None:
             old.__exit__(None, None, None)
+        self.box._mark(name, live=True)
+        if old_name and old_name != name:
+            self.box._mark(old_name)
 
     def rename(self, name, about=None) -> None:
         meta = dict(self._meta)
@@ -561,6 +575,10 @@ class Session:
         if self._lock is not None:
             lock, self._lock = self._lock, None
             lock.__exit__(None, None, None)
+            try:
+                self.box._mark(self.name)                   # not live now: mail waits without a marker
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- the MCP server

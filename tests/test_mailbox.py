@@ -202,6 +202,58 @@ class Notice(StoreCase):
         self.assertFalse((self.base / "pending" / "codex-souls").exists())
 
 
+class PendingMeansMailForALiveSession(StoreCase):
+    """pending/<name> is what every prompt hook lists without starting Python: mail left for a session that ended
+    must not keep it there, or every prompt on the machine pays the slow path forever."""
+
+    def marker(self, name):
+        return (self.base / "pending" / name).exists()
+
+    def test_mail_for_a_name_nobody_holds_sets_no_marker(self):
+        alice = self.join("claude-skyrim")
+        self.box.join("codex-souls", host="codex", project="C:/game").close()
+        alice.send("codex-souls", "hi")
+        self.assertFalse(self.marker("codex-souls"))
+        self.assertEqual(self.box.unread("codex-souls"), 1)
+
+    def test_joining_a_name_with_waiting_mail_sets_its_marker(self):
+        alice = self.join("claude-skyrim")
+        self.box.join("codex-souls", host="codex", project="C:/game").close()
+        alice.send("codex-souls", "hi")
+        self.join("codex-souls")
+        self.assertTrue(self.marker("codex-souls"))
+
+    def test_closing_a_session_clears_its_marker_and_keeps_its_mail(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        bob.close()
+        self.assertFalse(self.marker("codex-souls"))
+        self.assertEqual(self.box.unread("codex-souls"), 1)
+
+    def test_a_killed_session_s_marker_is_cleared_by_the_next_notice(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        lock, bob._lock = bob._lock, None            # the OS releases a killed process's lock; no close() runs
+        lock.__exit__(None, None, None)
+        self.assertTrue(self.marker("codex-souls"))
+        self.box.notice(ancestors=[], session_id=None)
+        self.assertFalse(self.marker("codex-souls"))
+
+    def test_prune_clears_the_marker_of_a_session_that_is_not_live(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        lock, bob._lock = bob._lock, None
+        lock.__exit__(None, None, None)
+        self.box.prune()
+        self.assertFalse(self.marker("codex-souls"))
+
+    def test_renaming_away_clears_the_old_name_s_marker(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        bob.rename("codex-other")
+        self.assertFalse(self.marker("codex-souls"))
+
+
 class CraftedFiles(StoreCase):
     """Any local process can write into the mailbox folder: nothing it writes may forge lines or stop the server."""
 
