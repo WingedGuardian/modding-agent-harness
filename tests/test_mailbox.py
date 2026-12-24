@@ -340,6 +340,38 @@ class MailForAnEarlierSession(StoreCase):
         self.assertIn("2 unread messages", line)
         self.assertIn("1 of them sent to an earlier session under this name", line)
 
+    def test_the_notice_counts_no_older_copy_mail_and_nothing_for_a_tokenless_record(self):
+        host = mailbox.process_identity(os.getpid())
+        self.join("codex-souls", host_process=host)
+        inbox = self.base / "inbox" / "codex-souls"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "00000000000000000001-old.json").write_text(json.dumps(
+            {"from": "claude-skyrim", "to": "codex-souls", "sent": "now", "text": "x"}), encoding="utf-8")
+        (self.base / "pending" / "codex-souls").touch()
+        self.assertNotIn("earlier session", self.box.notice(ancestors=[host], session_id=None))
+        rec = json.loads((self.base / "sessions" / "codex-souls.json").read_text(encoding="utf-8"))
+        rec.pop("token")                                     # a record written by an older copy
+        (self.base / "sessions" / "codex-souls.json").write_text(json.dumps(rec), encoding="utf-8")
+        (inbox / "00000000000000000002-new.json").write_text(json.dumps(
+            {"from": "claude-skyrim", "to": "codex-souls", "sent": "now", "text": "y", "for": None}), encoding="utf-8")
+        self.assertNotIn("earlier session", self.box.notice(ancestors=[host], session_id=None))
+
+    def test_a_holder_change_during_a_send_can_only_mark_the_mail_earlier(self):
+        """deliver reads the record before probing liveness: a newcomer that joins in between never gets the mail as
+        its own."""
+        alice = self.join("claude-skyrim")
+        self.box.join("codex-souls", host="codex", project="C:/game").close()
+        newcomer = []
+        real_live = mailbox.Mailbox.live
+
+        def live_after_a_join(box, name):
+            if name == "codex-souls" and not newcomer:
+                newcomer.append(self.join("codex-souls"))
+            return real_live(box, name)
+        with mock.patch.object(mailbox.Mailbox, "live", live_after_a_join):
+            alice.send("codex-souls", "for whoever held it")
+        self.assertIn(self.EARLIER, newcomer[0].read())
+
     def test_a_marker_failure_never_loses_mail_being_read_or_fails_a_send(self):
         alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
         with mock.patch.object(mailbox.Mailbox, "_mark", side_effect=OSError("denied")):
