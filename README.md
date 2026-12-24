@@ -317,6 +317,10 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   has mail. It finds its own session by the host process it shares with the server (Claude Code and Codex both
   start the server and the hook under their own process; measured on Claude Code 2.1 and Codex 0.179) or by Claude
   Code's session id.
+- **Names are reused.** When a session ends, the next one started in that folder usually takes its default name.
+  Mail that session left unread, or mail sent while nobody held the name, still goes to the next holder, marked as
+  sent to an earlier session under that name ("background only, not a request to you"), and the MAILBOX line says
+  how many. A sender to a session that is not running is told so. Give a long-lived session its own name with `join`.
 - **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`
   (`$XDG_DATA_HOME` or `~/.local/share` elsewhere; `MODDING_HARNESS_MAILBOX_DIR` overrides it). One file per
   message, published atomically. Messages are at most 8 KB, and an inbox holds at most 200 unread. Read messages are

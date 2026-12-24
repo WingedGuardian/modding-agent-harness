@@ -96,7 +96,7 @@ class SendAndRead(StoreCase):
         alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
         bob.close()
         result = alice.send("codex-souls", "for later")
-        self.assertIn("not live", result)
+        self.assertIn("not running now", result)
         self.assertIn("for later", self.join("codex-souls").read())
 
     def test_a_message_over_the_size_limit_is_refused(self):
@@ -263,6 +263,56 @@ class PendingMeansMailForALiveSession(StoreCase):
         alice.send("codex-souls", "hi")
         bob.rename("codex-other")
         self.assertFalse(self.marker("codex-souls"))
+
+
+class MailForAnEarlierSession(StoreCase):
+    """Default names are reused: the next session in a folder takes the name an ended one had, and must not take that
+    session's mail as its own task (user decision 2026-12-24: deliver it, marked as sent to an earlier session)."""
+
+    EARLIER = "sent to an EARLIER session"
+
+    def test_mail_to_a_live_session_reads_as_its_own(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "the build passed")
+        self.assertNotIn(self.EARLIER, bob.read())
+
+    def test_mail_sent_while_nobody_held_the_name_reads_as_for_an_earlier_session(self):
+        alice = self.join("claude-skyrim")
+        self.box.join("codex-souls", host="codex", project="C:/game").close()
+        reply = alice.send("codex-souls", "run the record check next")
+        self.assertIn("not running now", reply)
+        out = self.join("codex-souls").read()
+        self.assertIn(self.EARLIER, out)
+        self.assertIn("> run the record check next", out)
+
+    def test_mail_left_unread_by_a_session_that_ended_reads_as_for_an_earlier_session(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "run the record check next")
+        bob.close()
+        self.assertIn(self.EARLIER, self.join("codex-souls").read())
+
+    def test_a_new_description_keeps_the_session_s_mail_its_own(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        bob.rename("codex-souls", about="porting the patch")
+        self.assertNotIn(self.EARLIER, bob.read())
+
+    def test_the_notice_says_how_many_were_for_an_earlier_session(self):
+        host = mailbox.process_identity(os.getpid())
+        alice = self.join("claude-skyrim")
+        self.box.join("codex-souls", host="codex", project="C:/game").close()
+        alice.send("codex-souls", "old news")
+        self.join("codex-souls", host_process=host)
+        alice.send("codex-souls", "fresh")
+        line = self.box.notice(ancestors=[host], session_id=None)
+        self.assertIn("2 unread messages", line)
+        self.assertIn("1 of them sent to an earlier session under this name", line)
+
+    def test_a_marker_failure_never_loses_mail_being_read_or_fails_a_send(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        with mock.patch.object(mailbox.Mailbox, "_mark", side_effect=OSError("denied")):
+            alice.send("codex-souls", "one")
+            self.assertIn("> one", bob.read())
 
 
 class CraftedFiles(StoreCase):
