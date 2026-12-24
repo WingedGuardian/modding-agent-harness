@@ -1,0 +1,185 @@
+"""Adding one stdio MCP server to a project for Claude Code and Codex (modding_harness.mcp_registration)."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from modding_harness import mcp_registration as reg
+
+CMD = "C:\\Python\\python.exe"
+ARGS = ["-B", "C:\\core\\modding_harness\\mailbox.py", "serve", "--label", "skyrim"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "game"
+        self.root.mkdir()
+        self.state = Path(self._tmp.name) / "state"
+
+    def add(self, agent):
+        return reg.add(self.root, agent, "agent-mailbox", CMD, ARGS, self.state)
+
+    def remove(self, agent):
+        return reg.remove(self.root, agent, "agent-mailbox", CMD, ARGS, self.state)
+
+
+class Claude(Base):
+    def test_a_new_project_gets_the_server_enabled_and_its_tools_allowed(self):
+        self.add("claude")
+        servers = json.loads((self.root / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        self.assertEqual(servers["agent-mailbox"], {"type": "stdio", "command": CMD, "args": ARGS})
+        local = json.loads((self.root / ".claude/settings.local.json").read_text(encoding="utf-8"))
+        self.assertIn("agent-mailbox", local["enabledMcpjsonServers"])
+        self.assertIn("mcp__agent-mailbox", local["permissions"]["allow"])
+        self.assertEqual(reg.check(self.root, "claude", "agent-mailbox", CMD, ARGS), "ok")
+
+    def test_other_servers_and_settings_are_kept(self):
+        (self.root / ".mcp.json").write_text(json.dumps({"mcpServers": {"housecarl": {"type": "stdio",
+                                                                                     "command": "x"}}}))
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude/settings.local.json").write_text(json.dumps(
+            {"enabledMcpjsonServers": ["housecarl"], "permissions": {"allow": ["Bash(git status)"]}, "model": "opus"}))
+        self.add("claude")
+        servers = json.loads((self.root / ".mcp.json").read_text())["mcpServers"]
+        self.assertEqual(sorted(servers), ["agent-mailbox", "housecarl"])
+        local = json.loads((self.root / ".claude/settings.local.json").read_text())
+        self.assertEqual(local["model"], "opus")
+        self.assertEqual(local["enabledMcpjsonServers"], ["housecarl", "agent-mailbox"])
+        self.assertEqual(local["permissions"]["allow"], ["Bash(git status)", "mcp__agent-mailbox"])
+
+    def test_adding_twice_changes_nothing_the_second_time(self):
+        self.add("claude")
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual(self.add("claude"), [])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_a_different_entry_of_the_same_name_is_refused_and_left_alone(self):
+        (self.root / ".mcp.json").write_text(json.dumps({"mcpServers": {"agent-mailbox": {"command": "other"}}}))
+        before = (self.root / ".mcp.json").read_bytes()
+        with self.assertRaises(reg.Refused):
+            self.add("claude")
+        self.assertEqual((self.root / ".mcp.json").read_bytes(), before)
+        self.assertEqual(reg.check(self.root, "claude", "agent-mailbox", CMD, ARGS), "different")
+
+    def test_removal_restores_the_original_bytes(self):
+        original = b'{\n    "mcpServers": {"housecarl": {"command": "x"}}\n}\n'
+        (self.root / ".mcp.json").write_bytes(original)
+        self.add("claude")
+        self.remove("claude")
+        self.assertEqual((self.root / ".mcp.json").read_bytes(), original)
+        self.assertFalse((self.root / ".claude/settings.local.json").exists())
+
+    def test_removal_after_other_edits_takes_out_only_this_entry(self):
+        self.add("claude")
+        path = self.root / ".mcp.json"
+        data = json.loads(path.read_text())
+        data["mcpServers"]["later"] = {"command": "y"}
+        path.write_text(json.dumps(data))
+        self.remove("claude")
+        self.assertEqual(sorted(json.loads(path.read_text())["mcpServers"]), ["later"])
+
+    def test_removing_an_entry_this_tool_does_not_own_is_refused(self):
+        (self.root / ".mcp.json").write_text(json.dumps({"mcpServers": {"agent-mailbox": {"command": "other"}}}))
+        with self.assertRaises(reg.Refused):
+            self.remove("claude")
+
+    def test_a_file_that_is_not_json_is_refused_and_left_alone(self):
+        (self.root / ".mcp.json").write_text("{ broken")
+        with self.assertRaises(reg.Refused):
+            self.add("claude")
+        self.assertEqual((self.root / ".mcp.json").read_text(), "{ broken")
+
+    def test_crlf_files_stay_crlf(self):
+        (self.root / ".mcp.json").write_bytes(b'{\r\n  "mcpServers": {}\r\n}\r\n')
+        self.add("claude")
+        data = (self.root / ".mcp.json").read_bytes()
+        self.assertIn(b"\r\n", data)
+        self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+
+    def test_a_backup_of_each_changed_file_is_kept(self):
+        (self.root / ".mcp.json").write_text('{"mcpServers": {}}')
+        self.add("claude")
+        backups = list((self.state / "config-backups").glob("*.mcp.json*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), '{"mcpServers": {}}')
+
+
+class Codex(Base):
+    def config(self):
+        return (self.root / ".codex/config.toml").read_text(encoding="utf-8")
+
+    def test_the_server_is_appended_with_its_tools_approved(self):
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex/config.toml").write_text('[mcp_servers.housecarl]\ncommand = "x"\n')
+        self.add("codex")
+        text = self.config()
+        self.assertTrue(text.startswith('[mcp_servers.housecarl]\ncommand = "x"\n'))
+        self.assertIn('[mcp_servers.agent-mailbox]\n', text)
+        self.assertIn('command = "C:\\\\Python\\\\python.exe"\n', text)
+        self.assertIn('default_tools_approval_mode = "approve"\n', text)
+        self.assertEqual(reg.check(self.root, "codex", "agent-mailbox", CMD, ARGS), "ok")
+
+    def test_the_block_parses_as_toml_where_a_parser_exists(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib arrived in Python 3.11")
+        self.add("codex")
+        parsed = tomllib.loads(self.config())["mcp_servers"]["agent-mailbox"]
+        self.assertEqual(parsed, {"command": CMD, "args": ARGS, "default_tools_approval_mode": "approve"})
+
+    def test_adding_twice_changes_nothing_the_second_time(self):
+        self.add("codex")
+        before = self.config()
+        self.assertEqual(self.add("codex"), [])
+        self.assertEqual(self.config(), before)
+
+    def test_a_table_of_the_same_name_written_by_someone_else_is_refused(self):
+        (self.root / ".codex").mkdir()
+        for text in ('[mcp_servers.agent-mailbox]\ncommand = "other"\n',
+                     '[mcp_servers."agent-mailbox"]\ncommand = "other"\n',
+                     '[mcp_servers]\nagent-mailbox = { command = "other" }\n'):
+            (self.root / ".codex/config.toml").write_text(text)
+            with self.assertRaises(reg.Refused, msg=text):
+                self.add("codex")
+            self.assertEqual(self.config(), text)
+
+    def test_removal_restores_the_original_bytes(self):
+        (self.root / ".codex").mkdir()
+        original = b'model = "x"\r\n[mcp_servers.housecarl]\r\ncommand = "x"'          # CRLF, no final newline
+        (self.root / ".codex/config.toml").write_bytes(original)
+        self.add("codex")
+        self.assertNotIn(b"\n", (self.root / ".codex/config.toml").read_bytes().replace(b"\r\n", b""))
+        self.remove("codex")
+        self.assertEqual((self.root / ".codex/config.toml").read_bytes(), original)
+
+    def test_removal_after_other_edits_takes_out_only_the_block(self):
+        self.add("codex")
+        path = self.root / ".codex/config.toml"
+        path.write_text(self.config() + '\n[mcp_servers.later]\ncommand = "y"\n')
+        self.remove("codex")
+        self.assertNotIn("agent-mailbox", self.config())
+        self.assertIn("[mcp_servers.later]", self.config())
+
+    def test_a_changed_block_is_not_removed(self):
+        self.add("codex")
+        path = self.root / ".codex/config.toml"
+        path.write_text(self.config().replace("approve", "prompt"))
+        with self.assertRaises(reg.Refused):
+            self.remove("codex")
+
+
+class Hosts(Base):
+    def test_an_unknown_host_is_refused(self):
+        with self.assertRaises(reg.Refused):
+            reg.add(self.root, "notepad", "agent-mailbox", CMD, ARGS, self.state)
+
+    def test_a_name_that_is_not_a_plain_key_is_refused(self):
+        with self.assertRaises(reg.Refused):
+            reg.add(self.root, "codex", 'bad"]\n[x', CMD, ARGS, self.state)
+
+
+if __name__ == "__main__":
+    unittest.main()
