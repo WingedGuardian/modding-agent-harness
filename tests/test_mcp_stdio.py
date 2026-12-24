@@ -100,6 +100,39 @@ class Protocol(unittest.TestCase):
         code, _ = run(init())
         self.assertEqual(code, 0)
 
+    def test_a_null_id_is_treated_as_a_notification(self):
+        _, replies = run(init(), {"jsonrpc": "2.0", "id": None, "method": "ping"})
+        self.assertEqual([r["id"] for r in replies], [1])
+
+    def test_a_batch_gets_one_array_of_replies(self):
+        raw = json.dumps([{"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                          {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                          {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}]).encode()
+        out = io.BytesIO()
+        mcp_stdio.run({"name": "t", "version": "1"}, TOOLS, call, stdin=io.BytesIO(raw + b"\n"), stdout=out)
+        reply = json.loads(out.getvalue())
+        self.assertEqual([r["id"] for r in reply], [2, 3])
+
+    def test_a_tool_name_that_is_not_a_string_is_invalid_params(self):
+        _, replies = run(init(), {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": ["echo"], "arguments": {}}})
+        self.assertEqual(replies[1]["error"]["code"], -32602)
+
+    def test_a_lone_surrogate_in_a_result_does_not_kill_the_server(self):
+        out = io.BytesIO()
+        raw = (json.dumps(init()) + "\n" + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"text": "\ud800"}}}) + "\n").encode()
+        mcp_stdio.run({"name": "t", "version": "1"}, TOOLS, call, stdin=io.BytesIO(raw), stdout=out)
+        self.assertEqual(len(out.getvalue().splitlines()), 2)
+
+    def test_a_closed_stdout_ends_the_server_quietly(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError()
+        code = mcp_stdio.run({"name": "t", "version": "1"}, TOOLS, call,
+                             stdin=io.BytesIO(json.dumps(init()).encode() + b"\n"), stdout=Closed())
+        self.assertEqual(code, 0)
+
 
 class RealProcess(unittest.TestCase):
     def test_a_real_server_process_answers_over_pipes_without_hanging(self):

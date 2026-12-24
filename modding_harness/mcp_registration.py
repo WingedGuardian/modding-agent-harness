@@ -4,15 +4,19 @@ Claude Code: `<root>/.mcp.json` (`mcpServers.<name>`) plus `<root>/.claude/setti
 server (`enabledMcpjsonServers`) and allows its tools (`permissions.allow` gets `mcp__<name>`). Without those two,
 Claude Code asks before starting a project server and again before each call.
 
-Codex: `<root>/.codex/config.toml` gets one table, `[mcp_servers.<name>]`, appended as a marked block with
-`default_tools_approval_mode = "approve"`. Without that, `codex exec` refuses every call to the server ("requires
-approval, but approval policy is never"; measured on Codex 0.179). Python 3.10 has no TOML parser, so the file is
-never re-serialised: the block is appended as text and recognised as text, and a table of the same name written by
-anyone else is refused, never merged.
+Codex: `<root>/.codex/config.toml` gets one table, `[mcp_servers.<name>]`, appended as a block that starts with a
+marker comment, with `default_tools_approval_mode = "approve"`. Without that, `codex exec` refuses every call to the
+server ("requires approval, but approval policy is never"; measured on Codex 0.179). Python 3.10 has no TOML parser,
+so the file is never re-serialised: the block is appended and recognised as text. A table of that name without the
+marker, or an inline `mcp_servers = {...}` (after which a `[mcp_servers.x]` header is invalid TOML), is refused.
 
-Every write keeps a backup of the file it changes and a receipt (the file's hash before and after). Removal puts the
-original bytes back when the file is still exactly as this tool left it, and otherwise takes out only its own entry.
-An entry of the same name that differs from the one asked for is never changed or removed. Line endings are kept.
+Ownership is recorded, not guessed. Every write keeps a backup of the file and a receipt: the file's hash before
+this tool first touched it and after its latest write, the entry it wrote, and which list items (enabled server,
+allowed tools) it added. So:
+- running `add` again with a changed interpreter path updates this tool's own entry;
+- `remove` takes out only what this tool added, never a setting the user already had;
+- when the file is exactly as this tool last left it, `remove` puts the original bytes back.
+An entry of the same name that this tool did not write is never changed or removed. Line endings are kept.
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ from pathlib import Path
 HOSTS = ("claude", "codex")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MARK = "# {}: added by modding-agent-harness mcp_registration; remove it with the same tool"
+CLAUDE_FILES = (".mcp.json", ".claude/settings.local.json")
+CODEX_FILE = ".codex/config.toml"
 
 
 class Refused(Exception):
@@ -62,39 +68,50 @@ def _write(path: Path, data: bytes) -> None:
         raise
 
 
-def _receipt_path(state: Path, agent, name, rel) -> Path:
+# --------------------------------------------------------------------------- receipts
+
+def _receipt_path(state, agent, name, rel) -> Path:
     return Path(state) / "receipts" / "{}-{}-{}.json".format(agent, name, re.sub(r"[^A-Za-z0-9._-]", "_", rel))
 
 
+def _receipt(state, agent, name, rel) -> dict:
+    try:
+        rec = json.loads(_receipt_path(state, agent, name, rel).read_text(encoding="utf-8"))
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _commit(root: Path, state: Path, agent, name, changes) -> list:
-    """changes: [(rel, before bytes or None, after bytes)]. Back up, write, then record the receipt."""
+    """changes: [(rel, before bytes or None, after bytes, facts)]. Back up, write, then record the receipt. When the
+    file is still exactly as our last write left it, the receipt keeps the ORIGINAL bytes' hash and backup, so a later
+    removal restores the file as it was before this tool ever touched it."""
     stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
     done = []
-    for rel, before, after in changes:
+    for rel, before, after, facts in changes:
         path = root / rel
-        backup = None
-        if before is not None:
-            backup = Path(state) / "config-backups" / "{}-{}".format(stamp, rel.replace("/", "_"))
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            _write(backup, before)
+        old = _receipt(state, agent, name, rel)
+        if old and old.get("after") == _sha(before):
+            first_sha, backup = old.get("before"), old.get("backup")
+            facts = dict(facts, added=sorted(set(old.get("added", [])) | set(facts.get("added", []))))
+        else:
+            first_sha, backup = _sha(before), None
+            if before is not None:
+                backup = str(Path(state) / "config-backups" / "{}-{}".format(stamp, rel.replace("/", "_")))
+                _write(Path(backup), before)
         _write(path, after)
-        receipt = _receipt_path(state, agent, name, rel)
-        receipt.parent.mkdir(parents=True, exist_ok=True)
-        _write(receipt, (json.dumps({"path": str(path), "before": _sha(before), "after": _sha(after),
-                                      "backup": str(backup) if backup else None}, indent=1) + "\n").encode("utf-8"))
+        _write(_receipt_path(state, agent, name, rel),
+               (json.dumps(dict(facts, path=str(path), before=first_sha, after=_sha(after), backup=backup),
+                           indent=1, sort_keys=True) + "\n").encode("utf-8"))
         done.append(str(path))
     return done
 
 
-def _restore(root: Path, state: Path, agent, name, rel):
-    """Put back the original bytes when the file is exactly as our write left it; True when that happened."""
-    receipt = _receipt_path(state, agent, name, rel)
-    try:
-        rec = json.loads(receipt.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+def _restore(root: Path, state: Path, agent, name, rel) -> bool:
+    """Put back the original bytes when the file is exactly as our last write left it; True when that happened."""
+    rec = _receipt(state, agent, name, rel)
     path = root / rel
-    if _sha(_read(path)) != rec.get("after"):
+    if not rec or _sha(_read(path)) != rec.get("after"):
         return False
     if rec.get("before") is None:
         path.unlink(missing_ok=True)
@@ -103,7 +120,7 @@ def _restore(root: Path, state: Path, agent, name, rel):
         if original is None or _sha(original) != rec["before"]:
             return False
         _write(path, original)
-    receipt.unlink(missing_ok=True)
+    _receipt_path(state, agent, name, rel).unlink(missing_ok=True)
     return True
 
 
@@ -114,7 +131,7 @@ def _load_json(data, rel):
         return {}
     try:
         value = json.loads(data.decode("utf-8-sig"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise Refused("{} is not valid JSON; fix it by hand first".format(rel)) from None
     if not isinstance(value, dict):
         raise Refused("{} does not hold a JSON object".format(rel))
@@ -126,74 +143,125 @@ def _dump_json(value, like) -> bytes:
     return text.encode("utf-8").replace(b"\n", _newline(like))
 
 
-def _claude_plan(root: Path, name, entry):
-    """-> (changes, state) where state is ok | missing | different."""
-    mcp_rel, local_rel = ".mcp.json", ".claude/settings.local.json"
-    mcp_raw, local_raw = _read(root / mcp_rel), _read(root / local_rel)
-    mcp, local = _load_json(mcp_raw, mcp_rel), _load_json(local_raw, local_rel)
+def _servers(mcp, rel):
     servers = mcp.get("mcpServers", {})
     if not isinstance(servers, dict):
-        raise Refused("{} has an mcpServers value that is not an object".format(mcp_rel))
-    present = servers.get(name)
-    if present is not None and present != entry:
-        return [], "different"
-    changes = []
-    if present is None:
-        mcp.setdefault("mcpServers", {})[name] = entry
-        changes.append((mcp_rel, mcp_raw, _dump_json(mcp, mcp_raw)))
+        raise Refused("{} has an mcpServers value that is not an object".format(rel))
+    return servers
+
+
+def _lists(local, rel):
     enabled = local.get("enabledMcpjsonServers", [])
     perms = local.get("permissions", {})
     allow = perms.get("allow", []) if isinstance(perms, dict) else None
     if not isinstance(enabled, list) or not isinstance(allow, list):
-        raise Refused("{} has enabledMcpjsonServers or permissions.allow that is not a list".format(local_rel))
-    tool = "mcp__" + name
-    if name not in enabled or tool not in allow:
-        if name not in enabled:
-            local["enabledMcpjsonServers"] = enabled + [name]
-        if tool not in allow:
-            local.setdefault("permissions", {})["allow"] = allow + [tool]
-        changes.append((local_rel, local_raw, _dump_json(local, local_raw)))
-    return changes, "ok" if not changes else "missing"
+        raise Refused("{} has enabledMcpjsonServers or permissions.allow that is not a list".format(rel))
+    return enabled, allow
+
+
+def _claude_plan(root: Path, state, name, entry):
+    """-> (changes, status) where status is ok | missing | outdated | different."""
+    mcp_rel, local_rel = CLAUDE_FILES
+    mcp_raw, local_raw = _read(root / mcp_rel), _read(root / local_rel)
+    mcp, local = _load_json(mcp_raw, mcp_rel), _load_json(local_raw, local_rel)
+    servers = _servers(mcp, mcp_rel)
+    present = servers.get(name)
+    ours = state is not None and present is not None and _receipt(state, "claude", name, mcp_rel).get("entry") == present
+    if present is not None and present != entry and not ours:
+        return [], "different"
+    changes, status = [], "ok"
+    if present != entry:
+        mcp.setdefault("mcpServers", {})[name] = entry
+        changes.append((mcp_rel, mcp_raw, _dump_json(mcp, mcp_raw), {"entry": entry}))
+        status = "outdated" if present is not None else "missing"
+    enabled, allow = _lists(local, local_rel)
+    tool, added = "mcp__" + name, []
+    if name not in enabled:
+        local["enabledMcpjsonServers"] = enabled + [name]
+        added.append("enabled")
+    if tool not in allow:
+        local.setdefault("permissions", {})["allow"] = allow + [tool]
+        added.append("allow")
+    if added:
+        changes.append((local_rel, local_raw, _dump_json(local, local_raw), {"added": added}))
+        status = "missing" if status == "ok" else status
+    return changes, status
 
 
 def _claude_remove(root: Path, state: Path, name, entry) -> list:
-    mcp_rel, local_rel = ".mcp.json", ".claude/settings.local.json"
+    mcp_rel, local_rel = CLAUDE_FILES
     mcp_raw = _read(root / mcp_rel)
     mcp = _load_json(mcp_raw, mcp_rel)
-    present = mcp.get("mcpServers", {}).get(name) if isinstance(mcp.get("mcpServers"), dict) else None
-    if present is not None and present != entry:
+    servers = _servers(mcp, mcp_rel)
+    present = servers.get(name)
+    if present is not None and present != entry and _receipt(state, "claude", name, mcp_rel).get("entry") != present:
         raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, mcp_rel))
+    local_raw = _read(root / local_rel)
+    local = _load_json(local_raw, local_rel)                 # refuse a broken file before changing anything
+    added = set(_receipt(state, "claude", name, local_rel).get("added", []))
     done = []
     if present is not None:
         if not _restore(root, state, "claude", name, mcp_rel):
-            del mcp["mcpServers"][name]
+            del servers[name]
             _write(root / mcp_rel, _dump_json(mcp, mcp_raw))
+            _receipt_path(state, "claude", name, mcp_rel).unlink(missing_ok=True)
         done.append(str(root / mcp_rel))
-    local_raw = _read(root / local_rel)
-    if local_raw is not None and not _restore(root, state, "claude", name, local_rel):
-        local = _load_json(local_raw, local_rel)
-        changed = False
-        if isinstance(local.get("enabledMcpjsonServers"), list) and name in local["enabledMcpjsonServers"]:
-            local["enabledMcpjsonServers"] = [s for s in local["enabledMcpjsonServers"] if s != name]
-            changed = True
-        allow = local.get("permissions", {}).get("allow") if isinstance(local.get("permissions"), dict) else None
-        if isinstance(allow, list) and "mcp__" + name in allow:
-            local["permissions"]["allow"] = [a for a in allow if a != "mcp__" + name]
-            changed = True
-        if changed:
+    if local_raw is not None and added:
+        if not _restore(root, state, "claude", name, local_rel):
+            enabled, allow = _lists(local, local_rel)
+            if "enabled" in added and name in enabled:
+                local["enabledMcpjsonServers"] = [s for s in enabled if s != name]
+            if "allow" in added and "mcp__" + name in allow:
+                local["permissions"]["allow"] = [a for a in allow if a != "mcp__" + name]
             _write(root / local_rel, _dump_json(local, local_raw))
-            done.append(str(root / local_rel))
-    elif local_raw is not None:
+            _receipt_path(state, "claude", name, local_rel).unlink(missing_ok=True)
         done.append(str(root / local_rel))
     return done
 
 
 # --------------------------------------------------------------------------- Codex (TOML text)
 
+_TOML_ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+
+
+def toml_string(value: str) -> str:
+    """A TOML basic string. Not json.dumps: that writes characters past U+FFFF as surrogate-pair escapes and DEL as a
+    raw byte, both invalid TOML."""
+    out = []
+    for ch in str(value):
+        code = ord(ch)
+        if ch in _TOML_ESC:
+            out.append(_TOML_ESC[ch])
+        elif code < 0x20 or code == 0x7F:
+            out.append("\\u{:04X}".format(code))
+        elif 0xD800 <= code <= 0xDFFF:
+            raise Refused("a path holds an unpaired surrogate character and cannot be written to TOML")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def _block(name, command, args, nl: bytes) -> bytes:
-    lines = [MARK.format(name), "[mcp_servers.{}]".format(name), "command = " + json.dumps(command),
-             "args = " + json.dumps(list(args)), 'default_tools_approval_mode = "approve"']
+    lines = [MARK.format(name), "[mcp_servers.{}]".format(name), "command = " + toml_string(command),
+             "args = [" + ", ".join(toml_string(a) for a in args) + "]", 'default_tools_approval_mode = "approve"']
     return nl.join(line.encode("utf-8") for line in lines) + nl
+
+
+def _find_block(data: bytes, name, nl: bytes):
+    """(start, end, lines) of this tool's marked block, or None. The block is the marker line and the four after it."""
+    mark = MARK.format(name).encode("utf-8") + nl
+    at = data.find(mark)
+    if at < 0 or (at and not data[:at].endswith(nl)):
+        return None
+    end, lines = at, []
+    for _ in range(5):
+        stop = data.find(nl, end)
+        if stop < 0:
+            line, end = data[end:], len(data)
+        else:
+            line, end = data[end:stop], stop + len(nl)
+        lines.append(line)
+    return at, end, lines
 
 
 def _foreign(text: str, name) -> bool:
@@ -203,41 +271,48 @@ def _foreign(text: str, name) -> bool:
     return bool(header.search(text) or assign.search(text))
 
 
+def _inline_table(text: str) -> bool:
+    return bool(re.search(r"^\s*mcp_servers\s*=", text, re.M))
+
+
 def _codex_plan(root: Path, name, command, args):
-    rel = ".codex/config.toml"
-    raw = _read(root / rel)
+    raw = _read(root / CODEX_FILE)
     data = raw or b""
-    block = _block(name, command, args, _newline(raw))
-    if block in data:
-        rest = data.replace(block, b"")
-        return ([], "ok") if not _foreign(rest.decode("utf-8", "replace"), name) else ([], "different")
-    if _foreign(data.decode("utf-8", "replace"), name):
-        return [], "different"
-    nl = _newline(raw)
-    prefix = b"" if not data or data.endswith(b"\n") else nl
-    sep = nl if data else b""
-    return [(rel, raw, data + prefix + sep + block)], "missing"
-
-
-def _codex_remove(root: Path, state: Path, name, command, args) -> list:
-    rel = ".codex/config.toml"
-    raw = _read(root / rel)
-    if raw is None:
-        return []
-    if _restore(root, state, "codex", name, rel):
-        return [str(root / rel)]
     nl = _newline(raw)
     block = _block(name, command, args, nl)
-    if block not in raw:
-        if _foreign(raw.decode("utf-8", "replace"), name):
-            raise Refused("the {} table in {} is not the one this tool wrote; not removed".format(name, rel))
+    found = _find_block(data, name, nl)
+    rest = data if found is None else data[:found[0]] + data[found[1]:]
+    text = rest.decode("utf-8", "replace")
+    if _foreign(text, name) or _inline_table(text):
+        return [], "different"
+    if found is not None:
+        if data[found[0]:found[1]] == block:
+            return [], "ok"
+        return [(CODEX_FILE, raw, data[:found[0]] + block + data[found[1]:], {})], "outdated"
+    prefix = b"" if not data or data.endswith(b"\n") else nl
+    sep = nl if data else b""
+    return [(CODEX_FILE, raw, data + prefix + sep + block, {})], "missing"
+
+
+def _codex_remove(root: Path, state: Path, name) -> list:
+    raw = _read(root / CODEX_FILE)
+    if raw is None:
         return []
-    start = raw.index(block)
-    end = start + len(block)
+    if _restore(root, state, "codex", name, CODEX_FILE):
+        return [str(root / CODEX_FILE)]
+    nl = _newline(raw)
+    found = _find_block(raw, name, nl)
+    if found is None or found[2][1] != "[mcp_servers.{}]".format(name).encode() or \
+            found[2][4] != b'default_tools_approval_mode = "approve"':
+        if found is not None or _foreign(raw.decode("utf-8", "replace"), name):
+            raise Refused("the {} table in {} is not as this tool wrote it; not removed".format(name, CODEX_FILE))
+        return []
+    start, end = found[0], found[1]
     if raw[:start].endswith(nl + nl):                   # the blank line `add` put before the block
         start -= len(nl)
-    _write(root / rel, raw[:start] + raw[end:])
-    return [str(root / rel)]
+    _write(root / CODEX_FILE, raw[:start] + raw[end:])
+    _receipt_path(state, "codex", name, CODEX_FILE).unlink(missing_ok=True)
+    return [str(root / CODEX_FILE)]
 
 
 # --------------------------------------------------------------------------- public
@@ -253,33 +328,35 @@ def _entry(command, args):
     return {"type": "stdio", "command": str(command), "args": [str(a) for a in args]}
 
 
-def check(root, agent, name, command, args) -> str:
-    """ok (present and identical), missing, or different (an entry of that name this tool did not write)."""
+def check(root, agent, name, command, args, state=None) -> str:
+    """ok (present as asked), missing, outdated (this tool's own entry with other values: `add` updates it), or
+    different (an entry of that name this tool did not write)."""
     _check_args(agent, name)
     root = Path(root)
     if agent == "claude":
-        return _claude_plan(root, name, _entry(command, args))[1]
+        return _claude_plan(root, state, name, _entry(command, args))[1]
     return _codex_plan(root, name, str(command), [str(a) for a in args])[1]
 
 
 def add(root, agent, name, command, args, state) -> list:
-    """Register the server; returns the files changed ([] when it was already there). Refuses a different entry."""
+    """Register the server, or update this tool's own entry; returns the files changed ([] when nothing to do).
+    Refuses an entry of that name it did not write."""
     _check_args(agent, name)
     root = Path(root)
     if agent == "claude":
-        changes, status = _claude_plan(root, name, _entry(command, args))
+        changes, status = _claude_plan(root, state, name, _entry(command, args))
     else:
         changes, status = _codex_plan(root, name, str(command), [str(a) for a in args])
     if status == "different":
-        raise Refused("{} already has a {} server that this tool did not write; reconcile it by hand".format(
-            agent, name))
+        raise Refused("{} already has a {} server that this tool did not write (or, for Codex, an inline "
+                      "mcp_servers table); reconcile it by hand".format(agent, name))
     return _commit(root, Path(state), agent, name, changes) if changes else []
 
 
 def remove(root, agent, name, command, args, state) -> list:
-    """Take the server out again; returns the files changed. Refuses an entry this tool did not write."""
+    """Take out what this tool added; returns the files changed. Refuses an entry this tool did not write."""
     _check_args(agent, name)
     root = Path(root)
     if agent == "claude":
         return _claude_remove(root, Path(state), name, _entry(command, args))
-    return _codex_remove(root, Path(state), name, str(command), [str(a) for a in args])
+    return _codex_remove(root, Path(state), name)

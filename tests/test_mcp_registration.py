@@ -181,5 +181,43 @@ class Hosts(Base):
             reg.add(self.root, "codex", 'bad"]\n[x', CMD, ARGS, self.state)
 
 
+class ReviewFixes(Base):
+    def test_removal_keeps_settings_the_user_had_before(self):
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude/settings.local.json").write_text(json.dumps(
+            {"enabledMcpjsonServers": ["agent-mailbox"], "permissions": {"allow": ["mcp__agent-mailbox"]}}))
+        self.add("claude")
+        (self.root / ".mcp.json").write_text(json.dumps(json.loads((self.root / ".mcp.json").read_text())))
+        self.remove("claude")
+        local = json.loads((self.root / ".claude/settings.local.json").read_text())
+        self.assertEqual(local["enabledMcpjsonServers"], ["agent-mailbox"])
+        self.assertEqual(local["permissions"]["allow"], ["mcp__agent-mailbox"])
+
+    def test_a_changed_interpreter_updates_this_tools_own_entry(self):
+        for agent in ("claude", "codex"):
+            self.add(agent)
+            changed = reg.add(self.root, agent, "agent-mailbox", "D:\\Py\\python.exe", ARGS, self.state)
+            self.assertTrue(changed, agent)
+            self.assertEqual(reg.check(self.root, agent, "agent-mailbox", "D:\\Py\\python.exe", ARGS), "ok")
+
+    def test_an_inline_mcp_servers_table_is_refused(self):
+        (self.root / ".codex").mkdir()
+        text = 'mcp_servers = { other = { command = "x" } }\n'
+        (self.root / ".codex/config.toml").write_text(text)
+        with self.assertRaises(reg.Refused):
+            self.add("codex")
+        self.assertEqual((self.root / ".codex/config.toml").read_text(), text)
+
+    def test_unusual_characters_in_a_path_still_make_valid_toml(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib arrived in Python 3.11")
+        odd = ["C:\\Users\\J\u00f6rg \"Q\"\\\U0001F600\\mailbox.py", "a\x7fb", "tab\there"]
+        reg.add(self.root, "codex", "agent-mailbox", "C:\\P\u00fd\\python.exe", odd, self.state)
+        parsed = tomllib.loads((self.root / ".codex/config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(parsed["mcp_servers"]["agent-mailbox"]["args"], odd)
+
+
 if __name__ == "__main__":
     unittest.main()
