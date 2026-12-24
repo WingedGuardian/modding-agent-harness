@@ -247,6 +247,17 @@ class PendingMeansMailForALiveSession(StoreCase):
         self.box.prune()
         self.assertFalse(self.marker("codex-souls"))
 
+    def test_a_marker_that_cannot_be_written_never_fails_a_join_or_a_notice(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        with mock.patch.object(mailbox.Mailbox, "_mark", side_effect=OSError("denied")):
+            carol = self.join("codex-other")
+            self.assertTrue(self.box.live("codex-other"))
+            lock, bob._lock = bob._lock, None
+            lock.__exit__(None, None, None)
+            self.assertEqual(self.box.notice(ancestors=[], session_id=None), "")
+        carol.close()
+
     def test_renaming_away_clears_the_old_name_s_marker(self):
         alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
         alice.send("codex-souls", "hi")

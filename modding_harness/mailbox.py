@@ -486,7 +486,10 @@ class Mailbox:
         best, found = None, []
         for name in names:
             if not self.live(name):
-                self._mark(name)                            # its session ended unread: stop the hooks' slow path
+                try:
+                    self._mark(name)                        # its session ended unread: stop the hooks' slow path
+                except OSError:
+                    pass
                 continue
             rec = self.record(name) or {}
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else None
@@ -543,9 +546,12 @@ class Session:
         self._lock, self.name, self._meta = stack, name, dict(meta, about=about)
         if old is not None:
             old.__exit__(None, None, None)
-        self.box._mark(name, live=True)
-        if old_name and old_name != name:
-            self.box._mark(old_name)
+        try:                                                # the join stands; a marker is set again on delivery
+            self.box._mark(name, live=True)
+            if old_name and old_name != name:
+                self.box._mark(old_name)
+        except OSError:
+            pass
 
     def rename(self, name, about=None) -> None:
         meta = dict(self._meta)
