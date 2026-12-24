@@ -25,8 +25,9 @@ class _Closed(Exception):
 
 
 def _send(stdout, message) -> None:
+    data = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
     try:
-        stdout.write(json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
+        stdout.write(data)
         stdout.flush()
     except (OSError, ValueError) as exc:                    # BrokenPipe, or writing to a closed file
         raise _Closed() from exc

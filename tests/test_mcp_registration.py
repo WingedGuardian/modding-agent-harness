@@ -218,6 +218,32 @@ class ReviewFixes(Base):
         parsed = tomllib.loads((self.root / ".codex/config.toml").read_text(encoding="utf-8"))
         self.assertEqual(parsed["mcp_servers"]["agent-mailbox"]["args"], odd)
 
+    def test_a_block_the_user_extended_is_not_rewritten(self):
+        self.add("codex")
+        path = self.root / ".codex/config.toml"
+        text = path.read_text().replace("args = ", 'env = { A = "1" }\nargs = ')
+        path.write_text(text)
+        with self.assertRaises(reg.Refused):
+            reg.add(self.root, "codex", "agent-mailbox", "D:\\Py\\python.exe", ARGS, self.state)
+        self.assertEqual(path.read_text(), text)
+
+    def test_removal_after_two_adds_with_an_edit_between_takes_out_what_the_first_added(self):
+        self.add("claude")
+        local = self.root / ".claude/settings.local.json"
+        data = json.loads(local.read_text())
+        data["model"] = "opus"
+        local.write_text(json.dumps(data))
+        reg.add(self.root, "claude", "agent-mailbox", "D:\\Py\\python.exe", ARGS, self.state)
+        reg.remove(self.root, "claude", "agent-mailbox", "D:\\Py\\python.exe", ARGS, self.state)
+        data = json.loads(local.read_text())
+        self.assertNotIn("agent-mailbox", data.get("enabledMcpjsonServers", []))
+        self.assertNotIn("mcp__agent-mailbox", data.get("permissions", {}).get("allow", []))
+        self.assertEqual(data["model"], "opus")
+
+    def test_check_with_state_calls_this_tools_old_entry_outdated(self):
+        self.add("claude")
+        self.assertEqual(reg.check(self.root, "claude", "agent-mailbox", "D:\\new.exe", ARGS, self.state), "outdated")
+
 
 if __name__ == "__main__":
     unittest.main()

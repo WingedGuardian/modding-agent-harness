@@ -91,9 +91,10 @@ def _commit(root: Path, state: Path, agent, name, changes) -> list:
     for rel, before, after, facts in changes:
         path = root / rel
         old = _receipt(state, agent, name, rel)
+        if old.get("added") or facts.get("added"):          # what this tool added stays its own to remove
+            facts = dict(facts, added=sorted(set(old.get("added", [])) | set(facts.get("added", []))))
         if old and old.get("after") == _sha(before):
             first_sha, backup = old.get("before"), old.get("backup")
-            facts = dict(facts, added=sorted(set(old.get("added", [])) | set(facts.get("added", []))))
         else:
             first_sha, backup = _sha(before), None
             if before is not None:
@@ -247,6 +248,12 @@ def _block(name, command, args, nl: bytes) -> bytes:
     return nl.join(line.encode("utf-8") for line in lines) + nl
 
 
+def _ours(lines, name) -> bool:
+    """The five lines have the shape this tool writes: anything else (a user's added `env` line) is not its block."""
+    return (len(lines) == 5 and lines[1] == "[mcp_servers.{}]".format(name).encode() and lines[2].startswith(b"command = ")
+            and lines[3].startswith(b"args = [") and lines[4] == b'default_tools_approval_mode = "approve"')
+
+
 def _find_block(data: bytes, name, nl: bytes):
     """(start, end, lines) of this tool's marked block, or None. The block is the marker line and the four after it."""
     mark = MARK.format(name).encode("utf-8") + nl
@@ -288,6 +295,8 @@ def _codex_plan(root: Path, name, command, args):
     if found is not None:
         if data[found[0]:found[1]] == block:
             return [], "ok"
+        if not _ours(found[2], name):
+            return [], "different"
         return [(CODEX_FILE, raw, data[:found[0]] + block + data[found[1]:], {})], "outdated"
     prefix = b"" if not data or data.endswith(b"\n") else nl
     sep = nl if data else b""
@@ -302,8 +311,7 @@ def _codex_remove(root: Path, state: Path, name) -> list:
         return [str(root / CODEX_FILE)]
     nl = _newline(raw)
     found = _find_block(raw, name, nl)
-    if found is None or found[2][1] != "[mcp_servers.{}]".format(name).encode() or \
-            found[2][4] != b'default_tools_approval_mode = "approve"':
+    if found is None or not _ours(found[2], name):
         if found is not None or _foreign(raw.decode("utf-8", "replace"), name):
             raise Refused("the {} table in {} is not as this tool wrote it; not removed".format(name, CODEX_FILE))
         return []

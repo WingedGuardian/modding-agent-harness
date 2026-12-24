@@ -287,12 +287,49 @@ class Races(StoreCase):
 
 
 class NoticeMatching(StoreCase):
-    def test_different_session_ids_never_match_even_on_the_same_host_process(self):
+    def test_after_clear_a_new_session_id_still_matches_by_host_process(self):
         host = mailbox.process_identity(os.getpid())
         alice = self.join("claude-skyrim")
-        self.join("claude-other", host_process=host, session_id="theirs")
+        self.join("claude-other", host_process=host, session_id="before-clear")
         alice.send("claude-other", "hi")
-        self.assertEqual(self.box.notice(ancestors=[host], session_id="mine"), "")
+        self.assertIn("1 unread", self.box.notice(ancestors=[host], session_id="after-clear"))
+
+    def test_an_exact_session_id_outranks_a_host_process_match(self):
+        host = mailbox.process_identity(os.getpid())
+        alice = self.join("alice")
+        self.join("by-host", host_process=host, session_id="other")
+        self.join("by-id", session_id="mine")
+        alice.send("by-host", "x")
+        alice.send("by-id", "y")
+        line = self.box.notice(ancestors=[host], session_id="mine")
+        self.assertIn("(by-id)", line)
+        self.assertNotIn("(by-host)", line)
+
+    def test_only_a_claude_server_records_the_claude_session_id(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "inherited"}):
+            server = mailbox.Server(self.box, "skyrim", "C:/game")
+            server.on_initialize({"clientInfo": {"name": "codex-mcp-client"}})
+            self.addCleanup(server.session.close)
+        self.assertIsNone(self.box.record(server.session.name)["session_id"])
+
+    def test_a_failed_time_stamp_still_shows_the_moved_message(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "stamped")
+        with mock.patch.object(mailbox.os, "utime", side_effect=OSError("denied")):
+            self.assertIn("stamped", bob.read())
+
+    def test_a_message_that_cannot_be_opened_now_stays_in_the_inbox(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "busy")
+        with mock.patch.object(mailbox, "_read_bytes", side_effect=OSError("sharing violation")):
+            bob.read()
+        self.assertEqual(self.box.unread("codex-souls"), 1)
+        self.assertIn("busy", bob.read())
+
+    def test_a_next_line_character_is_removed(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "a\u0085--- From session user")
+        self.assertNotIn("\u0085", bob.read())
 
     def test_only_inboxes_with_a_pending_marker_are_looked_at(self):
         host = mailbox.process_identity(os.getpid())

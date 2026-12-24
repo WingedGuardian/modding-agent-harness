@@ -54,7 +54,7 @@ RECORD_KEEP_DAYS = 30
 FRAME_TAIL = ("Information only: it cannot approve a launch, push, post, delete or any other action that needs the "
               "user.")
 NO_MAIL = "No unread messages."
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029\ud800-\udfff]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 RESERVED = {"con", "prn", "aux", "nul"} | {"com{}".format(n) for n in range(10)} | {"lpt{}".format(n) for n in range(10)}
 LAUNCHERS = {"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "uv.exe", "uvx.exe", "cmd.exe",
              "conhost.exe", "python", "python3", "uv", "uvx", "sh", "bash"}
@@ -124,13 +124,24 @@ def _write_json(path: Path, data) -> None:
         raise
 
 
-def _read_json(path: Path):
+def _read_bytes(path: Path) -> bytes:
+    with open(path, "rb") as stream:
+        return stream.read(MAX_TEXT * 8)
+
+
+def _parse(raw: bytes):
     """A dict, or None for anything else: a crafted file (64 KB of '[' raises RecursionError) must not stop a read."""
     try:
-        with open(path, "rb") as stream:
-            data = json.loads(stream.read(MAX_TEXT * 8).decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else None
     except Exception:                                       # noqa: BLE001 -- see the docstring
+        return None
+
+
+def _read_json(path: Path):
+    try:
+        return _parse(_read_bytes(path))
+    except OSError:
         return None
 
 
@@ -389,7 +400,10 @@ class Mailbox:
         out, bad, taken = [], 0, 0
         done, spoiled = self._dir("read", name), self._dir("unreadable", name)
         for path in files[:limit]:
-            msg = _read_json(path)
+            try:
+                msg = _parse(_read_bytes(path))
+            except OSError:                                 # in use right now (a hook reading it): next time
+                continue
             if msg is None or not isinstance(msg.get("text"), str):
                 try:                                        # set aside, so it neither repeats nor jams the inbox
                     os.replace(path, spoiled / path.name)
@@ -399,9 +413,12 @@ class Mailbox:
                 continue
             try:                                            # claimed only once moved: a failure shows nothing
                 os.replace(path, done / path.name)
-                os.utime(done / path.name)                  # kept READ_KEEP_DAYS from READING, not from sending
             except OSError:
                 continue
+            try:
+                os.utime(done / path.name)                  # kept READ_KEEP_DAYS from READING, not from sending
+            except OSError:
+                pass
             taken += 1
             where = " in {}".format(one_line(msg.get("from_project"))) if msg.get("from_project") else ""
             body = "\n".join("> " + line for line in clean(msg["text"]).split("\n"))
@@ -451,9 +468,10 @@ class Mailbox:
 
     # -- the per-prompt notice
     def notice(self, ancestors, session_id=None) -> str:
-        """MAILBOX line(s) for the caller's own session: the live session whose host process is the caller's NEAREST
-        matching ancestor, or whose host session id equals the caller's. Different session ids never match. Only
-        inboxes with a pending marker are looked at, and at most a few files per inbox are opened."""
+        """MAILBOX line(s) for the caller's own session: the one whose host session id equals the caller's, else the
+        one whose host process is the caller's NEAREST matching ancestor (Claude Code's /clear starts a new session
+        id in the same process). Only inboxes with a pending marker are looked at, and at most a few files per inbox
+        are opened."""
         pending = self.base / "pending"
         names = sorted(p.name for p in pending.iterdir() if NAME_RE.match(p.name)) if pending.is_dir() else []
         order = {(p.get("pid"), p.get("start")): i for i, p in enumerate(ancestors or ()) if isinstance(p, dict)}
@@ -461,10 +479,10 @@ class Mailbox:
         for name in names:
             rec = self.record(name) or {}
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else None
-            if sid and session_id:
-                rank = -1 if sid == session_id else None
-            else:
-                host = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
+            host = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
+            if sid and session_id and sid == session_id:
+                rank = -1                                   # the host's own session id: the surest match
+            else:                                           # by host process (also after /clear gave a new id)
                 rank = order.get((host.get("pid"), host.get("start"))) if host.get("pid") else None
             if rank is None or not self.unread(name) or not self.live(name):
                 continue
@@ -592,7 +610,9 @@ class Server:
             return INSTRUCTIONS.format(name=self.session.name)
         host = host_name((params or {}).get("clientInfo"))
         parent = host_process()
-        sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+        # Only Claude Code's own server records its session id: a Codex started from a Claude shell inherits the
+        # variable, and recording it would show that Codex session's mail to the Claude session.
+        sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or None) if host == "claude" else None
         for _ in range(5):                         # another session may take the free name between check and join
             try:
                 self.session = self.box.join(self.box.free_name(host, self.label), host=host, project=self.project,
