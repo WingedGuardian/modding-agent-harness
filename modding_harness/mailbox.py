@@ -384,10 +384,12 @@ class Mailbox:
         inbox = self._dir("inbox", to)
         stamp = "{:020d}-{}".format(time.time_ns(), uuid.uuid4().hex[:12])
         sender_rec = self.record(sender) or {}
-        live = self.live(to)
         # The membership it was sent to: a later session under the same (reused, default) name reads it as mail for an
-        # EARLIER session, never as its own task (user decision 2026-12-24).
-        token = (self.record(to) or {}).get("token") if live else None
+        # EARLIER session, never as its own task (user decision 2026-12-24). The record is read BEFORE the liveness
+        # probe, so a holder that changes in between can only make mail read as earlier, never as the newcomer's own.
+        token = (self.record(to) or {}).get("token")
+        live = self.live(to)
+        token = token if live else None
         _write_json(inbox / (stamp + ".json"), {"from": sender, "to": to, "sent": _now(), "text": body,
                                                  "from_host": sender_rec.get("host", ""),
                                                  "from_project": sender_rec.get("project", ""),
@@ -444,7 +446,8 @@ class Mailbox:
             taken += 1
             where = " in {}".format(one_line(msg.get("from_project"))) if msg.get("from_project") else ""
             body = "\n".join("> " + line for line in clean(msg["text"]).split("\n"))
-            earlier = "" if token is not None and msg.get("for") == token else EARLIER.format(name)
+            # No "for" key: written by an older mailbox copy (another install not updated yet), so unknown: unmarked.
+            earlier = EARLIER.format(name) if "for" in msg and msg.get("for") != token else ""
             out.append("--- From session {} (an agent, not the user){} at {}.{} {}\n{}".format(
                 shown_name(msg.get("from")), where, one_line(msg.get("sent"), 40) or "?", earlier, FRAME_TAIL, body))
         self._remark(name)
@@ -529,7 +532,7 @@ class Mailbox:
             token = (self.record(name) or {}).get("token")
             for path in sorted((self.base / "inbox" / name).glob("*.json"))[:20]:
                 msg = _read_json(path) or {}
-                earlier += msg.get("for") is None or msg.get("for") != token
+                earlier += token is not None and "for" in msg and msg.get("for") != token
                 sender = shown_name(msg.get("from"))
                 if sender not in senders:
                     senders.append(sender)
@@ -556,7 +559,13 @@ class Session:
         except TimeoutError:
             raise Refused("{} is held by a live session; pick another name".format(name)) from None
         about = one_line(meta.get("about"), MAX_ABOUT)
-        token = uuid.uuid4().hex                            # this membership: mail delivered to it is its own
+        # This membership: mail delivered to it is its own. One token per Session (a rename and a return keep it), and
+        # a new server for the same Claude Code conversation (resume, /mcp reconnect) takes its old one back. Never by
+        # host process: one Codex or Antigravity process can host several conversations.
+        prev = self.box.record(name) or {}
+        sid = meta.get("session_id")
+        token = self._token or (prev.get("token") if sid and prev.get("session_id") == sid
+                                and isinstance(prev.get("token"), str) else None) or uuid.uuid4().hex
         record = {"host": str(meta.get("host") or ""), "project": str(meta.get("project") or ""), "about": about,
                   "joined": _now(), "pid": os.getpid(), "host_process": meta.get("host_process"),
                   "session_id": meta.get("session_id"), "token": token}

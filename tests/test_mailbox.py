@@ -297,6 +297,38 @@ class MailForAnEarlierSession(StoreCase):
         bob.rename("codex-souls", about="porting the patch")
         self.assertNotIn(self.EARLIER, bob.read())
 
+    def test_mail_from_an_older_copy_without_a_delivery_token_is_not_marked(self):
+        """An older mailbox copy (another install not updated yet) writes no "for" key: unknown, never "earlier"."""
+        bob = self.join("codex-souls")
+        inbox = self.base / "inbox" / "codex-souls"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "00000000000000000001-old.json").write_text(json.dumps(
+            {"from": "claude-skyrim", "to": "codex-souls", "sent": "now", "text": "a live request"}), encoding="utf-8")
+        self.assertNotIn(self.EARLIER, bob.read())
+
+    def test_a_resumed_conversation_keeps_its_membership(self):
+        """A new server for the same Claude Code conversation (resume, /mcp reconnect) reads its mail as its own."""
+        alice = self.join("claude-skyrim")
+        first = self.box.join("codex-souls", host="claude", project="C:/game", session_id="conv-1")
+        alice.send("codex-souls", "for conv-1")
+        first.close()
+        again = self.join("codex-souls", session_id="conv-1")
+        self.assertNotIn(self.EARLIER, again.read())
+
+    def test_another_conversation_under_the_name_still_reads_it_as_earlier(self):
+        alice = self.join("claude-skyrim")
+        first = self.box.join("codex-souls", host="claude", project="C:/game", session_id="conv-1")
+        alice.send("codex-souls", "for conv-1")
+        first.close()
+        self.assertIn(self.EARLIER, self.join("codex-souls", session_id="conv-2").read())
+
+    def test_leaving_a_name_and_coming_back_keeps_the_session_s_mail_its_own(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
+        alice.send("codex-souls", "hi")
+        bob.rename("codex-souls-port")
+        bob.rename("codex-souls")
+        self.assertNotIn(self.EARLIER, bob.read())
+
     def test_the_notice_says_how_many_were_for_an_earlier_session(self):
         host = mailbox.process_identity(os.getpid())
         alice = self.join("claude-skyrim")
