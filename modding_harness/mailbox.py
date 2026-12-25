@@ -693,9 +693,13 @@ class Mailbox:
             return [], []                                    # the name changed hands: this mail is not the asker's
         own, ages, never = [], [], []
         for path in fresh:
-            message = _read_json(path)
+            try:
+                message = _parse(_read_bytes(path))
+            except OSError:
+                continue                                     # not readable just now: the next look tries again
             if message is None:
-                continue                                     # not a message (or not readable just now): `read` sorts it
+                never.append(path.stem)                      # not a message: `read` sets it aside; it wakes nobody
+                continue
             if "for" in message and holder is not None and message.get("for") != holder:
                 never.append(path.stem)                      # for an earlier holder of the name: background only
                 continue
@@ -902,8 +906,13 @@ def codex_program(host):
     """The Codex program to queue a wake with: the one hosting this session, when it is Codex. It is there whatever
     PATH says, and nothing is searched: a PATH search on Windows also looks in the current folder, and an npm
     install offers only a .cmd shim, which needs a shell to start. None where the hosting program cannot be asked
-    for (macOS) or is not Codex."""
+    for (macOS) or is not Codex. Linux names a program that was replaced while running `<path> (deleted)`: the new
+    file at that path is used when there is one."""
     path = process_path(host.get("pid")) if isinstance(host, dict) and host.get("pid") else None
+    if path and path.endswith(" (deleted)"):
+        path = path[:-len(" (deleted)")]
+        if not os.path.isfile(path):
+            return None
     return path if path and os.path.basename(path).lower() in ("codex", "codex.exe") else None
 
 
@@ -1057,7 +1066,9 @@ class Server:
         self.host, self.waker = "", None
         self._program, self._retry_after, self._last_call = None, 0.0, None
         self._woke_at, self._answered = None, True
-        self._turn, self._turn_at_wake, self._expecting, self._woken_turns = None, None, False, []
+        # Codex turns: every turn id seen (newest last), the ones a wake started, the ones already seen when the
+        # newest wake was queued, and how many queued wakes have not shown their turn yet.
+        self._turns, self._woken_turns, self._turns_at_wake, self._expecting = [], [], frozenset(), 0
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1114,19 +1125,22 @@ class Server:
         if not program:
             self._retry_after = at + CODEX_RETRY_S          # look for the program again later, not every two seconds
             return False
-        reserved = self.box.reserve_wake(session.name, now=now)
+        reserved = self.box.reserve_wake(session.name, now=now, token=session._token)
         if not reserved:
             return False
-        before = (self._woke_at, self._answered, self._turn_at_wake, self._expecting)
+        before = (self._woke_at, self._answered, self._turns_at_wake, self._expecting)
+        if self._woke_at is not None and at - self._woke_at > CODEX_WAKE_ACTIVE_S:
+            self._expecting = 0                             # wakes that old never showed a turn: stop waiting for one
         # Marked as woken BEFORE the command runs: the woken turn's first call can arrive while it is still exiting.
-        self._woke_at, self._answered, self._turn_at_wake, self._expecting = at, False, self._turn, True
+        self._woke_at, self._answered, self._turns_at_wake = at, False, frozenset(self._turns)
+        self._expecting += 1
         outcome = queue(thread, WAKE_LINE.format(name=session.name), program)
         if outcome == QUEUED:
             return True
         self._retry_after = at + CODEX_RETRY_S
         if outcome == NOT_STARTED:
             self.box.release_wake(session.name, reserved)
-            self._woke_at, self._answered, self._turn_at_wake, self._expecting = before
+            self._woke_at, self._answered, self._turns_at_wake, self._expecting = before
             self._program = None                            # moved or updated away: look it up again next time
             return False
         return True                                         # UNSURE: Codex may have it, so it stays counted
@@ -1138,21 +1152,22 @@ class Server:
             self.session.close()
 
     def _is_woken_turn(self, turn_id, at) -> bool:
-        """True when this tool call belongs to a turn that a wake started. Codex names the turn in each call: the
-        first turn it names after a wake, other than the one seen before it, is that wake's turn, however long it
-        runs and whatever is queued after it. A call that names no turn is taken for a woken turn while the last
-        wake is younger than WAKE_WINDOW_S."""
+        """True when this tool call belongs to a turn that a wake started. Codex names the turn in each call. While
+        queued wakes have not shown their turn yet, a turn id never seen before is one of theirs: however late it
+        starts (wakes queue behind a running turn), however long it runs, and however many are queued. A call
+        that names no turn is taken for a woken turn while the newest wake is younger than WAKE_WINDOW_S.
+        Not told apart: a turn of the user's that began before the wake and made its first call after it."""
         if self._woke_at is None:
             return False
         if not isinstance(turn_id, str) or not turn_id:
             return at - self._woke_at < WAKE_WINDOW_S
         if turn_id in self._woken_turns:
             return True
-        if self._expecting and turn_id != self._turn_at_wake and at - self._woke_at < WAKE_WINDOW_S:
-            self._expecting = False
-            self._woken_turns = (self._woken_turns + [turn_id])[-50:]
-            return True
-        return False
+        if turn_id in self._turns or self._expecting <= 0 or at - self._woke_at > CODEX_WAKE_ACTIVE_S:
+            return False
+        self._expecting -= 1
+        self._woken_turns = (self._woken_turns + [turn_id])[-200:]
+        return True
 
     def _note_conversation(self, meta, clock=time.monotonic) -> None:
         """Codex names the conversation in every tool call's `_meta` (measured, codex-cli 0.179.0). Codex is known
@@ -1170,9 +1185,12 @@ class Server:
         turn_id = turn.get("turn_id") if turn else None
         if not self._is_woken_turn(turn_id, at):
             self._last_call = at
-        if isinstance(turn_id, str) and turn_id:
-            self._turn = turn_id
-        self._answered = True
+        named = isinstance(turn_id, str) and bool(turn_id)
+        if named and turn_id not in self._turns:
+            self._turns = (self._turns + [turn_id])[-200:]
+        if not named or turn_id not in self._turns_at_wake:
+            self._answered = True                            # a turn that began after the newest wake has acted;
+            #                                                  one already running when it was queued answers nothing
         thread = meta.get("threadId") or (turn.get("thread_id") if turn else None)
         if not (isinstance(thread, str) and _THREAD_RE.match(thread)):
             thread = None

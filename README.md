@@ -327,15 +327,19 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     on stderr) and every other outcome into exit 0. **Never register the Python command itself:** Python exits 2
     when it cannot open the script or parse its arguments, and the session would then be woken at every turn end,
     with none of the limits below able to act. The newest turn's waiter serves the session and earlier ones leave,
-    since the host keeps an earlier turn's waiter running.
+    since the host keeps an earlier turn's waiter running. Mail that arrives while a turn is running reaches the
+    model in that turn (measured), with no extra turn. A session left open with nobody at it keeps being woken,
+    within the limits below: each woken turn's end starts a new waiter.
   - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
     hosts it (nothing is searched for on PATH; not on macOS, where the hosting program cannot be asked for). It
     knows the thread only after that conversation's first mailbox tool call, so a Codex session that never used
     the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox tool call, and
     the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
-    Codex's background server has no window to show its turns. So a Codex session you work in for eight hours
-    without any mailbox tool call is not woken either, until its next one. One wake at a time: the next is queued
-    only after the conversation called a mailbox tool again, or five minutes passed.
+    Codex's background server has no window to show its turns. So a Codex session is not woken once eight hours
+    have passed since its last mailbox tool call outside a woken turn, however recently you typed in it, until
+    its next such call. Not told apart: a turn of yours that began before a wake was queued and made its first
+    mailbox call after it is taken for the woken turn. One wake at a time: the next is queued only after a turn
+    that began after the wake called a mailbox tool, or five minutes passed.
   - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
     says it comes from the mailbox, not from the user, and that mail cannot approve anything. A wake queued while
     the conversation is busy runs after the current turn, and may run before your own next prompt.
@@ -345,7 +349,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     nobody. A wake is recorded before it is delivered, so a wake that cannot be recorded does not happen. A Codex
     wake is taken back only when the command could not start; one that started and then failed or timed out may
     have been delivered and stays counted. A recorded wake that was not delivered is not tried again: the mail
-    shows at the session's next turn.
+    shows at the session's next turn. The limits belong to the name: a new session under a reused name inherits
+    what its predecessor used in the last 24 hours.
   - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
     every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
     the same for the processes that have it set; a server under Codex's background server keeps the environment
@@ -356,7 +361,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     hours after its last turn; a Claude Code session renamed with `join`, until its next turn end; a Codex
     conversation that changes thread on the same server before its next mailbox tool call. A message queued for a
     Codex conversation that is not loaded is stored by Codex and runs when the conversation is next resumed
-    (measured), so a wake line can be the first thing a resumed conversation sees.
+    (measured), so a wake line can be the first thing a resumed conversation sees. The Codex route was measured
+    on conversations loaded in Codex's background server; an open interactive window, and one started with
+    `--no-daemon`, were not measured.
   - A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as
     passing Python's own exit code through), have it start Python directly (the waiter finds its session through
     its own parent processes), and test that it maps only exit 10 to the wake signal.

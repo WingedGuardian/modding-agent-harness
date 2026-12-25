@@ -693,9 +693,8 @@ class WakeClaims(StoreCase):
             self.alice.send("codex-souls", "m{}".format(n))
             self.assertTrue(self.claim(start + n))
         self.alice.send("codex-souls", "one more")
-        with mock.patch.object(mailbox, "_read_json", side_effect=AssertionError("opened a mail file")):
-            with mock.patch.object(mailbox.Mailbox, "record", side_effect=AssertionError("read the record")):
-                self.assertEqual(self.claim(start + mailbox.WAKE_CAP), "")
+        with mock.patch.object(mailbox, "_read_bytes", side_effect=AssertionError("opened a mail file")):
+            self.assertEqual(self.claim(start + mailbox.WAKE_CAP), "")
 
     def test_an_old_mail_with_a_late_name_ends_the_grace_for_a_young_one(self):
         self.grace(10)
@@ -775,16 +774,40 @@ class WakeClaims(StoreCase):
         self.join("codex-souls")
         self.assertEqual(self.claim(), "")
         self.assertEqual((len(self.state()["seen"]), self.state()["times"]), (1, []))     # remembered, not counted
-        with mock.patch.object(mailbox, "_read_json", side_effect=AssertionError("opened it again")):
+        with mock.patch.object(mailbox, "_read_bytes", side_effect=AssertionError("opened it again")):
             self.assertEqual(self.claim(), "")
         self.alice.send("codex-souls", "for the session that holds it now")
         self.assertTrue(self.claim())
 
-    def test_a_file_that_is_not_a_message_wakes_nobody(self):
+    def test_a_file_that_is_not_a_message_wakes_nobody_and_is_not_parsed_again(self):
         inbox = self.base / "inbox" / "codex-souls"
         inbox.mkdir(parents=True, exist_ok=True)
         (inbox / "00000000000000000001-junk.json").write_text("[not a message", encoding="utf-8")
         self.assertEqual(self.claim(), "")
+        with mock.patch.object(mailbox, "_read_bytes", side_effect=AssertionError("parsed it again")):
+            self.assertEqual(self.claim(), "")
+
+    def test_a_message_that_cannot_be_opened_just_now_wakes_at_a_later_look(self):
+        self.alice.send("codex-souls", "real mail")
+        real, opened = mailbox._read_bytes, []
+
+        def busy_once(path):
+            if "inbox" in str(path):
+                opened.append(path)
+                if len(opened) == 1:
+                    raise PermissionError("in use")
+            return real(path)
+
+        with mock.patch.object(mailbox, "_read_bytes", busy_once):
+            self.assertEqual(self.claim(), "")
+            self.assertTrue(self.claim())
+
+    def test_a_full_size_message_that_is_not_ascii_survives_the_round_trip(self):
+        """Records are written as ASCII JSON: each such letter takes six bytes on disk, under the read limit."""
+        text = "\u00e9" * (mailbox.MAX_TEXT // 2)
+        self.alice.send("codex-souls", text)
+        self.assertTrue(self.claim())
+        self.assertIn(text, self.bob.read())
 
     def test_only_one_of_many_claimers_at_once_gets_the_wake(self):
         self.alice.send("codex-souls", "x")
@@ -1479,6 +1502,97 @@ class CodexWake(StoreCase):
         self.assertFalse(self.wake())
         self.assertEqual(len(self.queued), 1)
 
+    def test_a_woken_turn_that_starts_long_after_it_was_queued_is_still_a_woken_turn(self):
+        """A wake queued behind a running turn starts its own turn when that one ends."""
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 3600
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 900                                             # fifteen minutes in the queue
+        self.tool_call(turn="woken-turn")
+        self.now += 2700 + 60                                       # the user's last use is now past the limit
+        self.alice.send(self.name, "two")
+        self.assertFalse(self.wake())
+
+    def test_every_queued_wake_has_its_own_turn_that_does_not_count_as_use(self):
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 3600
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-1")
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())                                # queued behind woken-1
+        self.now += 1200
+        self.tool_call(turn="woken-1")                              # still working
+        self.tool_call(turn="woken-2")                              # the second wake's turn, twenty minutes late
+        self.now += 2400 + 60
+        self.alice.send(self.name, "three")
+        self.assertFalse(self.wake())
+        self.assertEqual(len(self.queued), 2)
+
+    def test_two_wakes_queued_before_either_turn_shows_are_both_woken_turns(self):
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 3600
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += mailbox.CODEX_RETRY_S + 1                       # unanswered: one more may be queued
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-1")
+        self.tool_call(turn="woken-2")
+        self.now += 3600                                            # the user's last use is now past the limit
+        self.alice.send(self.name, "three")
+        self.assertFalse(self.wake())
+        self.assertEqual(len(self.queued), 2)
+
+    def test_the_users_running_turn_still_counts_as_use_after_a_wake_is_queued_behind_it(self):
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.now += 3600
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())                                # queued behind the user's turn
+        self.now += 5
+        self.tool_call(turn="users-turn")                           # the user's turn again: a real use, now
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 60                # the woken turn never called a tool
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())
+
+    def test_a_turn_that_was_already_running_when_a_wake_was_queued_does_not_answer_it(self):
+        """Or a woken turn that keeps sending would let wake after wake queue up behind itself."""
+        self.tool_call(turn="users-turn")
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-1")
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())                                # woken-1 answered the first
+        self.now += 5
+        self.tool_call(turn="woken-1")                              # still the same turn: answers nothing new
+        self.alice.send(self.name, "three")
+        self.assertFalse(self.wake())
+        self.tool_call(turn="woken-2")                              # the second wake's turn has acted
+        self.assertTrue(self.wake())
+
+    def test_a_wake_that_could_not_start_leaves_no_turn_expected(self):
+        """Or the user's next turn would be taken for a woken one and not count as use."""
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.alice.send(self.name, "one")
+        self.answer = mailbox.NOT_STARTED
+        self.assertFalse(self.wake())
+        self.answer = mailbox.QUEUED
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 10
+        self.tool_call(turn="the-user-again")                       # a real use, just inside the limit
+        self.now += 100                                             # past the first use's limit
+        self.assertTrue(self.wake())
+
+    def test_the_codex_server_claims_for_its_own_membership(self):
+        self.tool_call()
+        self.alice.send(self.name, "ready")
+        with mock.patch.object(self.box, "reserve_wake", wraps=self.box.reserve_wake) as reserve:
+            self.assertTrue(self.wake())
+        self.assertEqual(reserve.call_args.kwargs.get("token"), self.box.record(self.name)["token"])
+
     def test_a_later_turn_counts_as_use_again(self):
         self.tool_call(turn="users-turn")
         self.alice.send(self.name, "one")
@@ -1577,6 +1691,14 @@ class CodexWake(StoreCase):
                 with mock.patch.object(mailbox, "process_path", return_value=path):
                     self.assertEqual(mailbox.codex_program({"pid": 1}), wanted, path)
             self.assertIsNone(mailbox.codex_program(None))
+
+    def test_a_codex_replaced_while_running_is_found_at_its_path_again(self):
+        """Linux names the old program `<path> (deleted)` after an update in place."""
+        with mock.patch.object(mailbox, "process_path", return_value="/opt/codex/bin/codex (deleted)"):
+            with mock.patch.object(mailbox.os.path, "isfile", return_value=True):
+                self.assertEqual(mailbox.codex_program({"pid": 1}), "/opt/codex/bin/codex")
+            with mock.patch.object(mailbox.os.path, "isfile", return_value=False):
+                self.assertIsNone(mailbox.codex_program({"pid": 1}))
 
     def test_a_running_programs_path_is_found(self):
         path = mailbox.process_path(os.getpid())
