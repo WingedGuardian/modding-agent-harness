@@ -83,7 +83,8 @@ CODEX_WAKE_ACTIVE_S = 8 * 3600     # a Codex conversation is woken only this lon
 CODEX_RETRY_S = 300                # after a `codex queue` that failed, the next try; also how long one wake is
 #                                    given to be answered before the next may be queued
 _WAITER_RE = re.compile(r"^[0-9a-f]{32}$")
-QUEUED, NOT_STARTED, UNSURE = "queued", "not started", "unsure"      # what became of one `codex queue` command
+# What became of one `codex queue` command.
+QUEUED, NOT_STARTED, REFUSED, UNSURE = "queued", "not started", "refused", "unsure"
 # Codex shows a queued wake as a USER message (measured, codex-cli 0.179.0), so the line carries nothing another
 # agent wrote: no mail text and no sender name. Mail arrives only through `read`, framed as an agent's.
 WAKE_LINE = ("MAILBOX: unread mail is waiting for this session ({name}). This line was sent by the agent mailbox on "
@@ -697,7 +698,7 @@ class Mailbox:
                 message = _parse(_read_bytes(path))
             except OSError:
                 continue                                     # not readable just now: the next look tries again
-            if message is None:
+            if message is None or not isinstance(message.get("text"), str):
                 never.append(path.stem)                      # not a message: `read` sets it aside; it wakes nobody
                 continue
             if "for" in message and holder is not None and message.get("for") != holder:
@@ -919,14 +920,15 @@ def codex_program(host):
 def codex_queue(thread: str, line: str, program, run=None) -> str:
     """`codex queue --thread <id> --message <line>`: Codex's own way to hand a message to a conversation; an idle
     one then starts a turn (measured, codex-cli 0.179.0). Hidden, bounded, reads no input. Returns QUEUED (exit 0),
-    NOT_STARTED (the program could not be started: nothing was sent), or UNSURE (it started and then timed out or
-    exited non-zero: Codex may have taken the message all the same). Never raises."""
+    NOT_STARTED (the program could not be started: nothing was sent), REFUSED (it ran and exited non-zero: Codex
+    said no), or UNSURE (it started and did not finish in time: Codex may have taken the message all the same).
+    Never raises."""
     try:
         done = (run or subprocess.run)(
             [program, "queue", "--thread", thread, "--message", line], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
             creationflags=0x08000000 if os.name == "nt" else 0)            # CREATE_NO_WINDOW
-        return QUEUED if getattr(done, "returncode", 1) == 0 else UNSURE
+        return QUEUED if getattr(done, "returncode", 1) == 0 else REFUSED
     except OSError:
         return NOT_STARTED
     except Exception:                                       # noqa: BLE001 -- a timeout, or anything after the start
@@ -954,7 +956,8 @@ class Session:
         sid = meta.get("session_id")
         token = self._token or (prev.get("token") if sid and prev.get("session_id") == sid
                                 and isinstance(prev.get("token"), str) else None) or uuid.uuid4().hex
-        record = {"host": str(meta.get("host") or ""), "project": str(meta.get("project") or ""), "about": about,
+        record = {"host": str(meta.get("host") or ""), "project": str(meta.get("project") or "")[:1024],
+                  "about": about,
                   "joined": _now(), "pid": os.getpid(), "host_process": meta.get("host_process"),
                   "session_id": meta.get("session_id"), "token": token}
         try:
@@ -1069,6 +1072,7 @@ class Server:
         # Codex turns: every turn id seen (newest last), the ones a wake started, the ones already seen when the
         # newest wake was queued, and how many queued wakes have not shown their turn yet.
         self._turns, self._woken_turns, self._turns_at_wake, self._expecting = [], [], frozenset(), 0
+        self._state = threading.Lock()              # the waker thread and the tool calls both change the above
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1106,18 +1110,20 @@ class Server:
     def wake_once(self, queue=codex_queue, program=False, now=None, clock=time.monotonic) -> bool:
         """Queue one wake to this Codex conversation when it has mail to be woken for; True when a wake was (or
         may have been) handed to Codex. The wake is recorded BEFORE the command runs. It is taken back only when the
-        command could not even start; a command that started and then failed or timed out may have delivered the
-        message, so its wake stays counted. Nothing is tried while the conversation is unknown (no tool call yet),
-        it has been silent for CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, or a failure is recent."""
+        command could not even start. One that Codex refused (non-zero exit) stays counted, with no turn expected.
+        One that did not finish in time may have been delivered: it stays counted and its turn is expected.
+        Nothing is tried while the conversation is unknown (no tool call yet), it has been silent for
+        CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, or a failure is recent."""
         session = self.session
         thread = session._meta.get("session_id") if session is not None else None
         if not thread or not (self.box.base / "pending" / session.name).exists():
             return False
         at = clock()
-        if self._last_call is None or at - self._last_call > CODEX_WAKE_ACTIVE_S or at < self._retry_after:
-            return False
-        if not self._answered and at - self._woke_at < CODEX_RETRY_S:
-            return False                                    # one wake at a time: the woken turn reads all the mail
+        with self._state:
+            if self._last_call is None or at - self._last_call > CODEX_WAKE_ACTIVE_S or at < self._retry_after:
+                return False
+            if not self._answered and at - self._woke_at < CODEX_RETRY_S:
+                return False                                # one wake at a time: the woken turn reads all the mail
         if program is False:
             if self._program is None:
                 self._program = codex_program(session._meta.get("host_process"))
@@ -1128,22 +1134,27 @@ class Server:
         reserved = self.box.reserve_wake(session.name, now=now, token=session._token)
         if not reserved:
             return False
-        before = (self._woke_at, self._answered, self._turns_at_wake, self._expecting)
-        if self._woke_at is not None and at - self._woke_at > CODEX_WAKE_ACTIVE_S:
-            self._expecting = 0                             # wakes that old never showed a turn: stop waiting for one
-        # Marked as woken BEFORE the command runs: the woken turn's first call can arrive while it is still exiting.
-        self._woke_at, self._answered, self._turns_at_wake = at, False, frozenset(self._turns)
-        self._expecting += 1
-        outcome = queue(thread, WAKE_LINE.format(name=session.name), program)
+        with self._state:
+            before = (self._woke_at, self._answered, self._turns_at_wake)
+            if self._woke_at is not None and at - self._woke_at > CODEX_WAKE_ACTIVE_S:
+                self._expecting = 0                         # wakes that old never showed a turn: stop waiting for one
+            # Marked as woken BEFORE the command runs: the woken turn's first call can arrive while it is exiting.
+            self._woke_at, self._answered, self._turns_at_wake = at, False, frozenset(self._turns)
+            self._expecting += 1
+        outcome = queue(thread, WAKE_LINE.format(name=session.name), program)   # not under the lock: see above
         if outcome == QUEUED:
             return True
-        self._retry_after = at + CODEX_RETRY_S
+        with self._state:
+            self._retry_after = at + CODEX_RETRY_S
+            if outcome == UNSURE:
+                return True                                 # Codex may have it: counted, and its turn is expected
+            self._expecting = max(0, self._expecting - 1)   # no turn will come of it
+            if self._woke_at == at:                         # nothing newer was marked meanwhile
+                self._woke_at, self._answered, self._turns_at_wake = before
         if outcome == NOT_STARTED:
             self.box.release_wake(session.name, reserved)
-            self._woke_at, self._answered, self._turns_at_wake, self._expecting = before
             self._program = None                            # moved or updated away: look it up again next time
-            return False
-        return True                                         # UNSURE: Codex may have it, so it stays counted
+        return False
 
     def close(self) -> None:
         if self.waker is not None:
@@ -1156,7 +1167,11 @@ class Server:
         queued wakes have not shown their turn yet, a turn id never seen before is one of theirs: however late it
         starts (wakes queue behind a running turn), however long it runs, and however many are queued. A call
         that names no turn is taken for a woken turn while the newest wake is younger than WAKE_WINDOW_S.
-        Not told apart: a turn of the user's that began before the wake and made its first call after it."""
+        Not told apart: a turn of the user's whose first call comes while a wake's turn is still expected, either
+        because it began before the wake or because the wake never showed a turn of its own (Codex never ran it,
+        or its turn called no mailbox tool). Such a turn is taken for the woken one, for at most
+        CODEX_WAKE_ACTIVE_S after the newest wake; the error makes the conversation woken less, never more.
+        The caller holds `_state`."""
         if self._woke_at is None:
             return False
         if not isinstance(turn_id, str) or not turn_id:
@@ -1183,14 +1198,15 @@ class Server:
             return
         at = clock()
         turn_id = turn.get("turn_id") if turn else None
-        if not self._is_woken_turn(turn_id, at):
-            self._last_call = at
-        named = isinstance(turn_id, str) and bool(turn_id)
-        if named and turn_id not in self._turns:
-            self._turns = (self._turns + [turn_id])[-200:]
-        if not named or turn_id not in self._turns_at_wake:
-            self._answered = True                            # a turn that began after the newest wake has acted;
-            #                                                  one already running when it was queued answers nothing
+        with self._state:
+            if not self._is_woken_turn(turn_id, at):
+                self._last_call = at
+            named = isinstance(turn_id, str) and bool(turn_id)
+            if named and turn_id not in self._turns:
+                self._turns = (self._turns + [turn_id])[-200:]
+            if not named or turn_id not in self._turns_at_wake:
+                self._answered = True                        # a turn that began after the newest wake has acted;
+                #                                              one already running when it was queued answers nothing
         thread = meta.get("threadId") or (turn.get("thread_id") if turn else None)
         if not (isinstance(thread, str) and _THREAD_RE.match(thread)):
             thread = None

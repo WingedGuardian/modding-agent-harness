@@ -787,6 +787,13 @@ class WakeClaims(StoreCase):
         with mock.patch.object(mailbox, "_read_bytes", side_effect=AssertionError("parsed it again")):
             self.assertEqual(self.claim(), "")
 
+    def test_a_json_object_without_message_text_is_not_a_message(self):
+        inbox = self.base / "inbox" / "codex-souls"
+        inbox.mkdir(parents=True, exist_ok=True)
+        for n, junk in enumerate(({}, {"from": "x"}, {"text": 7})):
+            (inbox / "0000000000000000000{}-junk.json".format(n)).write_text(json.dumps(junk), encoding="utf-8")
+        self.assertEqual(self.claim(), "")
+
     def test_a_message_that_cannot_be_opened_just_now_wakes_at_a_later_look(self):
         self.alice.send("codex-souls", "real mail")
         real, opened = mailbox._read_bytes, []
@@ -832,6 +839,13 @@ class WakeClaims(StoreCase):
         self.alice.send("codex-souls", "two")
         self.assertTrue(self.claim())
         self.assertEqual(len(self.state()["seen"]), 1)
+
+
+class RecordFields(StoreCase):
+    def test_a_project_path_has_a_length_limit(self):
+        """It is copied into every message the session sends; without a limit a message could pass the read limit."""
+        self.join("claude-skyrim", project="C:/" + "x" * 5000)
+        self.assertEqual(len(self.box.record("claude-skyrim")["project"]), 1024)
 
 
 class WritingRecords(StoreCase):
@@ -1574,16 +1588,98 @@ class CodexWake(StoreCase):
         self.tool_call(turn="woken-2")                              # the second wake's turn has acted
         self.assertTrue(self.wake())
 
+    def answered_wake_then_the_user_again(self):
+        """One wake that ran and was answered, then a real use by the user well after it. Returns that use's time."""
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-1")
+        self.now += mailbox.WAKE_WINDOW_S + 100
+        self.tool_call(turn="users-second-turn")
+        return self.now
+
     def test_a_wake_that_could_not_start_leaves_no_turn_expected(self):
         """Or the user's next turn would be taken for a woken one and not count as use."""
+        used = self.answered_wake_then_the_user_again()
+        self.alice.send(self.name, "two")
+        self.answer = mailbox.NOT_STARTED
+        self.assertFalse(self.wake())
+        self.assertEqual(len(self.times()), 1)                      # and it was taken back
+        self.answer = mailbox.QUEUED
+        self.now = used + mailbox.CODEX_WAKE_ACTIVE_S - 10
+        self.tool_call(turn="users-third-turn")                     # a real use, just inside the limit
+        self.now += 100                                             # past the earlier use's limit
+        self.assertTrue(self.wake())
+
+    def test_a_failed_wake_soon_after_a_good_one_still_expects_no_turn(self):
         self.tool_call(turn="users-turn")                           # at 1000
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-1")
+        self.now += mailbox.WAKE_WINDOW_S + 100
+        self.tool_call(turn="users-second-turn")
+        self.alice.send(self.name, "two")
+        self.answer = mailbox.NOT_STARTED
+        self.assertFalse(self.wake())
+        self.answer = mailbox.QUEUED
+        self.now += 3600
+        self.tool_call(turn="users-third-turn")                     # a new turn while the good wake is still recent
+        used = self.now
+        self.now = used + mailbox.CODEX_WAKE_ACTIVE_S - 60          # past the second turn's limit
+        self.assertTrue(self.wake())
+
+    def test_after_a_wake_that_could_not_start_a_call_without_a_turn_id_is_the_users(self):
+        self.tool_call()                                            # at 1000; this Codex names no turns
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 1000
         self.alice.send(self.name, "one")
         self.answer = mailbox.NOT_STARTED
         self.assertFalse(self.wake())
         self.answer = mailbox.QUEUED
-        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 10
-        self.tool_call(turn="the-user-again")                       # a real use, just inside the limit
-        self.now += 100                                             # past the first use's limit
+        self.now += 60
+        self.tool_call()                                            # no wake happened: this is the user
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 60                # far past the first call's limit
+        self.assertTrue(self.wake())
+
+    def test_a_wake_codex_refused_stays_counted_and_expects_no_turn(self):
+        used = self.answered_wake_then_the_user_again()
+        self.alice.send(self.name, "two")
+        self.answer = mailbox.REFUSED
+        self.assertFalse(self.wake())
+        self.assertEqual(len(self.times()), 2)                      # counted: Codex was reached
+        self.assertFalse(self.wake())                               # and not tried again at once
+        self.answer = mailbox.QUEUED
+        self.now = used + mailbox.CODEX_WAKE_ACTIVE_S - 10
+        self.tool_call(turn="users-third-turn")                     # counts as use: no woken turn was expected
+        self.now += 100
+        self.alice.send(self.name, "three")
+        self.assertTrue(self.wake())
+
+    def test_a_wake_whose_turn_never_showed_stops_being_expected_after_the_limit(self):
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())                                # its turn never calls a mailbox tool
+        woke = self.now
+        self.now = woke + mailbox.CODEX_WAKE_ACTIVE_S + 1
+        self.tool_call(turn="users-second-turn")                    # too late to be that wake's turn: a real use
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())
+
+    def test_a_wake_long_after_one_that_never_showed_expects_one_turn_not_two(self):
+        self.tool_call(turn="users-turn")                           # at 1000
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())                                # never shows a turn
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S + 1
+        self.tool_call(turn="users-second-turn")
+        self.alice.send(self.name, "two")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call(turn="woken-2")                              # the second wake's turn
+        self.now += 3600
+        self.tool_call(turn="users-third-turn")                     # must count as use: nothing else is expected
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 60
+        self.alice.send(self.name, "three")
         self.assertTrue(self.wake())
 
     def test_the_codex_server_claims_for_its_own_membership(self):
@@ -1631,7 +1727,9 @@ class CodexWake(StoreCase):
         self.now += 120                                             # and its call did not count as use
         self.tool_call(turn="woken-turn")
         self.alice.send(self.name, "three")
-        self.assertFalse(self.wake())
+        self.assertFalse(self.wake())                               # unanswered: woken-turn was already running
+        self.now += mailbox.CODEX_RETRY_S + 1
+        self.assertFalse(self.wake())                               # and the user's last use is past the limit
 
     def test_a_server_started_while_waking_was_off_wakes_once_it_is_on(self):
         mailbox.set_wake(False, self.base)
@@ -1679,7 +1777,7 @@ class CodexWake(StoreCase):
 
         self.assertEqual(outcome(missing), mailbox.NOT_STARTED)
         self.assertEqual(outcome(slow), mailbox.UNSURE)
-        self.assertEqual(outcome(lambda argv, **kw: _Done(1)), mailbox.UNSURE)
+        self.assertEqual(outcome(lambda argv, **kw: _Done(1)), mailbox.REFUSED)
         self.assertEqual(outcome(lambda argv, **kw: _Done(0)), mailbox.QUEUED)
 
     def test_only_the_hosting_program_is_used_and_only_when_it_is_codex(self):

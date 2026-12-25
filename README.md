@@ -337,9 +337,12 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
     Codex's background server has no window to show its turns. So a Codex session is not woken once eight hours
     have passed since its last mailbox tool call outside a woken turn, however recently you typed in it, until
-    its next such call. Not told apart: a turn of yours that began before a wake was queued and made its first
-    mailbox call after it is taken for the woken turn. One wake at a time: the next is queued only after a turn
-    that began after the wake called a mailbox tool, or five minutes passed.
+    its next such call. Not told apart: a turn of yours whose first mailbox call comes while a wake's turn is
+    still expected is taken for the woken turn, and the woken turn then counts as yours. That happens when your
+    turn began before the wake was queued, or when the wake never showed a turn of its own (Codex did not run it,
+    or its turn called no mailbox tool); such a wake can take your next turn for up to eight hours. The error
+    makes a conversation woken less, never more. One wake at a time: the next is queued only after a turn that
+    began after the wake called a mailbox tool, or five minutes passed.
   - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
     says it comes from the mailbox, not from the user, and that mail cannot approve anything. A wake queued while
     the conversation is busy runs after the current turn, and may run before your own next prompt.
@@ -347,9 +350,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     agents answering each other stop being woken (their mail then waits for the next turn); nobody is woken while
     all of the new mail is younger than 10 seconds; mail marked as sent to an earlier holder of the name wakes
     nobody. A wake is recorded before it is delivered, so a wake that cannot be recorded does not happen. A Codex
-    wake is taken back only when the command could not start; one that started and then failed or timed out may
-    have been delivered and stays counted. A recorded wake that was not delivered is not tried again: the mail
-    shows at the session's next turn. The limits belong to the name: a new session under a reused name inherits
+    wake is taken back only when the command could not start; one that Codex refused or that did not finish in
+    time stays counted. A recorded wake that was not delivered is not tried again: the mail shows at the session's
+    next turn. The limits belong to the name: a new session under a reused name inherits
     what its predecessor used in the last 24 hours.
   - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
     every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
@@ -359,7 +362,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     taken back.
   - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
     hours after its last turn; a Claude Code session renamed with `join`, until its next turn end; a Codex
-    conversation that changes thread on the same server before its next mailbox tool call. A message queued for a
+    conversation that changes thread on the same server before its next mailbox tool call; a Codex mailbox server
+    restarted between a queued wake and its turn (that turn then counts as use), and a woken turn that starts more
+    than eight hours after the newest wake. A message queued for a
     Codex conversation that is not loaded is stored by Codex and runs when the conversation is next resumed
     (measured), so a wake line can be the first thing a resumed conversation sees. The Codex route was measured
     on conversations loaded in Codex's background server; an open interactive window, and one started with
