@@ -317,19 +317,33 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   conversation (Claude Code's session id; Codex's thread id, which Codex sends with every tool call), else by the
   host process it shares with the server. Codex's background server runs every conversation's mailbox server
   under one process (measured, Codex 0.179 with the 0.180 daemon), so a Codex session recorded under another
-  conversation is never matched by process.
+  conversation is never matched by process. Codex conversations that have not made a mailbox tool call yet are
+  still matched by process, and under the background server they see each other's MAILBOX line until they do.
 - **An idle session can be woken.** Mail then starts a turn in the receiving session (measured on Claude Code
   2.1.358 and codex-cli 0.179.0):
-  - Claude Code: a turn-end hook marked `asyncRewake` runs `mailbox.py wait` with the hook's JSON on stdin. It waits
-    in the background and exits 2 with the line on stderr when that session has mail. The project registers the
-    hook; one waiter serves a session, since the host leaves an earlier turn's waiter running.
-  - Codex: the session's own server runs `codex queue --thread <id> --message <line>`. It knows the thread only
-    after that conversation's first mailbox tool call, so a Codex session that never used the mailbox is not woken.
+  - Claude Code: a turn-end (`Stop`) hook marked `asyncRewake`, with a `timeout` longer than six hours, runs
+    `mailbox.py wait` in the background with the hook's JSON on stdin. `wait` prints the line and exits 10 when
+    that session has mail. The project's hook wrapper turns exactly that into the host's signal (exit 2, the line
+    on stderr) and every other outcome into exit 0. **Never register the Python command itself:** Python exits 2
+    when it cannot open the script or parse its arguments, and the session would then be woken at every turn end,
+    with none of the limits below able to act. The newest turn's waiter serves the session and earlier ones leave,
+    since the host keeps an earlier turn's waiter running.
+  - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
+    hosts it. It knows the thread only after that conversation's first mailbox tool call, so a Codex session
+    that never used the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox
+    tool call: one left loaded in Codex's background server has no window to show its turns.
   - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
     says it comes from the mailbox, not from the user, and that mail cannot approve anything.
-  - Limits: one wake per batch of unread mail, at most 5 per session per 10 minutes (then mail waits for the next
-    turn), and mail younger than 10 seconds is left for a session that is already working.
-  - `MODDING_HARNESS_MAILBOX_WAKE=off` turns waking off for every process that has it set.
+  - Limits: one wake per batch of unread mail; at most 5 per session per 10 minutes and 20 per 24 hours, so two
+    agents answering each other stop being woken (their mail then waits for the next turn); mail younger than
+    10 seconds is left alone, because a session that is working reads it by itself.
+  - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
+    every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
+    the same for the processes that have it set; a server under Codex's background server keeps the environment
+    that server started with, so use the command there.
+  - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
+    hours after its last turn; a Codex conversation that changes thread on the same server before its next
+    mailbox tool call.
 - **Names are reused.** When a session ends, the next one started in that folder usually takes its default name.
   Mail that session left unread, or mail sent while nobody held the name, still goes to the next holder, marked as
   sent to an earlier session under that name ("background only, not a request to you"), and the MAILBOX line says
