@@ -799,6 +799,31 @@ def wake_enabled(environ=None, base=None) -> bool:
     return wake_switch(environ, base) == "on"
 
 
+def _is_console(stream) -> bool:
+    """True when `stream` is a terminal a person can type at or read. Windows reports the NUL device as a terminal
+    (isatty is true for it: measured), so there the console itself is asked."""
+    try:
+        fd = stream.fileno()
+        if not os.isatty(fd):
+            return False
+        if os.name != "nt":
+            return True
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(msvcrt.get_osfhandle(fd)),
+                                                          ctypes.byref(mode)))
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def at_a_terminal() -> bool:
+    """True when a person is typing the command: an agent's shell tool gives it pipes or the null device. This
+    stops an agent that simply runs `wake on` because a message asked. It is not a lock: the switch is a file the
+    agent's own user account can delete, and a program can open a terminal of its own."""
+    return _is_console(sys.stdin) and _is_console(sys.stdout)
+
+
 def set_wake(on: bool, base=None) -> None:
     """Turn waking on or off for this computer. Off reaches every waiter and server within one look, running ones
     included. On lets Codex servers wake again at once; a Claude Code waiter that already left comes back at that
@@ -809,7 +834,7 @@ def set_wake(on: bool, base=None) -> None:
     if not on:
         folder.mkdir(parents=True, exist_ok=True)
         if not switch.exists():
-            switch.write_text("agent-mailbox waking is off: `mailbox.py wake on` turns it on again\n",
+            switch.write_text("agent-mailbox waking is off. The user turns it on again, from their own terminal.\n",
                               encoding="utf-8")
     elif switch.is_dir() and not switch.is_symlink():
         switch.rmdir()
@@ -1253,8 +1278,10 @@ class Server:
             return
         about, project, joined = (one_line(rec.get("about"), MAX_ABOUT), one_line(rec.get("project")),
                                   one_line(rec.get("joined"), 40))
-        known = "; ".join(part for part in ("working on: " + about if about else "", "folder: " + project if project
-                                            else "", "joined the mailbox " + joined if joined else "") if part)
+        # `about` is another agent's text: quoted and named as its own words, so it cannot pass as this refusal's.
+        known = "; ".join(part for part in ("working on, in its own words: " + json.dumps(about, ensure_ascii=False)
+                                            if about else "", "folder: " + project if project else "",
+                                            "joined the mailbox " + joined if joined else "") if part)
         raise Refused("{to} is a running session of the same host as you, which has its own messaging: use {tools} "
                       "({how}). That reaches it at once, even when it is idle; mail may wait unread until its next "
                       "turn. Nothing was sent. What the mailbox knows about {to}: {known}. Only if no listed session "
@@ -1378,6 +1405,10 @@ def main(argv=None) -> int:
             sys.stdout.buffer.write((line + "\n").encode("utf-8", "replace"))
         return code
     if args.command == "wake":
+        if args.state == "on" and not at_a_terminal():      # switching it back on is the user's decision
+            print("waking was not switched on: `wake on` is the user's to run, in their own terminal (on Windows: "
+                  "PowerShell or Command Prompt)")
+            return 1
         if args.state != "status":
             try:
                 set_wake(args.state == "on")

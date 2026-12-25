@@ -365,7 +365,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
     every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
     the same for the processes that have it set; a server under Codex's background server keeps the environment
-    that server started with, so use the command there. After `wake on`, Codex servers wake again at their next
+    that server started with, so use the command there. `wake on` is refused unless a person runs it at a
+    terminal (pipes and the null device do not count): it stops an agent that runs the command because a message
+    asked, and it is not a lock, since the switch is a file. After `wake on`, Codex servers wake again at their next
     look and a Claude Code session gets its waiter back at its next turn end. A wake Codex already queued is not
     taken back.
   - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
