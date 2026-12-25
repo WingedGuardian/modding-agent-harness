@@ -331,27 +331,35 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
     hosts it (nothing is searched for on PATH; not on macOS, where the hosting program cannot be asked for). It
     knows the thread only after that conversation's first mailbox tool call, so a Codex session that never used
-    the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox tool call, and a
-    woken turn's own calls do not count: one left loaded in Codex's background server has no window to show its
-    turns. One wake at a time: the next is queued only after the conversation called a mailbox tool again, or
-    five minutes passed.
+    the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox tool call, and
+    the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
+    Codex's background server has no window to show its turns. So a Codex session you work in for eight hours
+    without any mailbox tool call is not woken either, until its next one. One wake at a time: the next is queued
+    only after the conversation called a mailbox tool again, or five minutes passed.
   - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
-    says it comes from the mailbox, not from the user, and that mail cannot approve anything.
+    says it comes from the mailbox, not from the user, and that mail cannot approve anything. A wake queued while
+    the conversation is busy runs after the current turn, and may run before your own next prompt.
   - Limits: one wake per batch of unread mail; at most 5 per session per 10 minutes and 20 per 24 hours, so two
     agents answering each other stop being woken (their mail then waits for the next turn); nobody is woken while
     all of the new mail is younger than 10 seconds; mail marked as sent to an earlier holder of the name wakes
-    nobody. A wake is recorded before it is delivered, so a wake that cannot be recorded does not happen.
+    nobody. A wake is recorded before it is delivered, so a wake that cannot be recorded does not happen. A Codex
+    wake is taken back only when the command could not start; one that started and then failed or timed out may
+    have been delivered and stays counted. A recorded wake that was not delivered is not tried again: the mail
+    shows at the session's next turn.
   - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
     every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
     the same for the processes that have it set; a server under Codex's background server keeps the environment
-    that server started with, so use the command there. After `wake on`, Codex servers wake again at once and a
-    Claude Code session gets its waiter back at its next turn end. A wake Codex already queued is not taken back.
+    that server started with, so use the command there. After `wake on`, Codex servers wake again at their next
+    look and a Claude Code session gets its waiter back at its next turn end. A wake Codex already queued is not
+    taken back.
   - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
     hours after its last turn; a Claude Code session renamed with `join`, until its next turn end; a Codex
-    conversation that changes thread on the same server before its next mailbox tool call; Codex conversations
-    that are not loaded when the wake is queued (not measured).
+    conversation that changes thread on the same server before its next mailbox tool call. A message queued for a
+    Codex conversation that is not loaded is stored by Codex and runs when the conversation is next resumed
+    (measured), so a wake line can be the first thing a resumed conversation sees.
   - A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as
-    passing Python's own exit code through) and test that it maps only exit 10 to the wake signal.
+    passing Python's own exit code through), have it start Python directly (the waiter finds its session through
+    its own parent processes), and test that it maps only exit 10 to the wake signal.
 - **Names are reused.** When a session ends, the next one started in that folder usually takes its default name.
   Mail that session left unread, or mail sent while nobody held the name, still goes to the next holder, marked as
   sent to an earlier session under that name ("background only, not a request to you"), and the MAILBOX line says

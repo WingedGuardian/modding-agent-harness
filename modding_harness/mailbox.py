@@ -83,6 +83,7 @@ CODEX_WAKE_ACTIVE_S = 8 * 3600     # a Codex conversation is woken only this lon
 CODEX_RETRY_S = 300                # after a `codex queue` that failed, the next try; also how long one wake is
 #                                    given to be answered before the next may be queued
 _WAITER_RE = re.compile(r"^[0-9a-f]{32}$")
+QUEUED, NOT_STARTED, UNSURE = "queued", "not started", "unsure"      # what became of one `codex queue` command
 # Codex shows a queued wake as a USER message (measured, codex-cli 0.179.0), so the line carries nothing another
 # agent wrote: no mail text and no sender name. Mail arrives only through `read`, framed as an agent's.
 WAKE_LINE = ("MAILBOX: unread mail is waiting for this session ({name}). This line was sent by the agent mailbox on "
@@ -95,8 +96,9 @@ EARLIER = (" It was sent to an EARLIER session under the name {}, which ended be
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 RESERVED = {"con", "prn", "aux", "nul"} | {"com{}".format(n) for n in range(10)} | {"lpt{}".format(n) for n in range(10)}
 LAUNCHERS = {"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "uv.exe", "uvx.exe", "cmd.exe",
-             "conhost.exe", "bash.exe", "sh.exe", "pwsh.exe", "powershell.exe", "python", "python3", "uv", "uvx",
-             "sh", "bash", "dash", "zsh", "pwsh"}
+             "conhost.exe", "bash.exe", "sh.exe", "pwsh.exe", "powershell.exe", "env.exe", "timeout.exe",
+             "winpty.exe", "python", "python3", "uv", "uvx", "sh", "bash", "dash", "zsh", "pwsh", "env", "timeout",
+             "nohup", "winpty"}
 FIELD_CAP = 200                    # characters of one shown field (project, time, host, about)
 README = ("Messages between agent sessions on this machine (modding-agent-harness mailbox).\n"
           "Disposable by declaration: read messages are deleted {} days after reading; session records with no\n"
@@ -150,7 +152,8 @@ def _write_json(path: Path, data) -> None:
     """Write-then-rename in the same folder: a reader sees the old record or the new one, never half of one. A
     failure at any step leaves no part file behind."""
     part = path.with_name(".part-" + uuid.uuid4().hex)
-    encoded = (json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    # ASCII only: a lone surrogate in a record read back from disk must not make the next write raise.
+    encoded = (json.dumps(data, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii")
     try:
         fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         try:
@@ -668,30 +671,33 @@ class Mailbox:
                 "times": [float(t) for t in times
                           if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t) < 1e12]}
 
-    def wake_due(self, name, now=None, environ=None) -> list:
-        """The unread mail `name` has not been woken for (file names without .json, oldest first) when it should be
-        woken for it now, else []. Nothing when waking is off, nothing is new, all of the new mail is younger than
-        WAKE_GRACE_S, or the session reached WAKE_CAP per window or WAKE_DAY_CAP per day. Mail marked for an
-        earlier holder of the name (background only) wakes nobody, and neither does a file that is not a message.
-        Mail is compared by NAME against what was woken for, never by order, so a file with a late name does not
-        hide mail that arrives after it."""
+    def _wake_scan(self, name, now, environ, token):
+        """(mail to wake for now, mail that will never wake): file names without .json. See `wake_due`."""
         if not wake_enabled(environ, self.base):
-            return []
-        now = time.time() if now is None else now
+            return [], []
         try:
             state = self._wake_state(name)
         except OSError:
-            return []
+            return [], []
+        since = [now - t for t in state["times"] if now - t >= 0]       # a time in the future is no history
+        if sum(1 for age in since if age < WAKE_WINDOW_S) >= WAKE_CAP or \
+                sum(1 for age in since if age < 86400) >= WAKE_DAY_CAP:
+            return [], []                                    # before any mail file is opened
         inbox = self.base / "inbox" / name
         unread = sorted(inbox.glob("*.json")) if inbox.is_dir() else []
         fresh = [p for p in unread if p.stem not in state["seen"]][:MAX_UNREAD]
         if not fresh:
-            return []
-        token = (self.record(name) or {}).get("token")
-        own, ages = [], []
+            return [], []
+        holder = (self.record(name) or {}).get("token")
+        if token is not None and holder != token:
+            return [], []                                    # the name changed hands: this mail is not the asker's
+        own, ages, never = [], [], []
         for path in fresh:
             message = _read_json(path)
-            if message is None or ("for" in message and token is not None and message.get("for") != token):
+            if message is None:
+                continue                                     # not a message (or not readable just now): `read` sorts it
+            if "for" in message and holder is not None and message.get("for") != holder:
+                never.append(path.stem)                      # for an earlier holder of the name: background only
                 continue
             try:
                 ages.append(now - path.stat().st_mtime)
@@ -699,41 +705,51 @@ class Mailbox:
                 continue
             own.append(path.stem)
         if not own or 0 <= max(ages) < WAKE_GRACE_S:         # the grace runs from the OLDEST new mail
-            return []
-        since = [now - t for t in state["times"] if now - t >= 0]       # a time in the future is no history
-        if sum(1 for age in since if age < WAKE_WINDOW_S) >= WAKE_CAP or \
-                sum(1 for age in since if age < 86400) >= WAKE_DAY_CAP:
-            return []
-        return own
+            return [], never
+        return own, never
 
-    def record_wake(self, name, stems, now=None) -> None:
-        """This session was woken for `stems`: they wake nobody again, and the wake counts toward the caps."""
+    def wake_due(self, name, now=None, environ=None, token=None) -> list:
+        """The unread mail `name` has not been woken for (file names without .json, oldest first) when it should be
+        woken for it now, else []. Nothing when waking is off, nothing is new, all of the new mail is younger than
+        WAKE_GRACE_S, or the session reached WAKE_CAP per window or WAKE_DAY_CAP per day. Mail marked for an
+        earlier holder of the name (background only) wakes nobody, and neither does a file that is not a message.
+        Mail is compared by NAME against what was woken for, never by order, so a file with a late name does not
+        hide mail that arrives after it. `token`: the membership the asker serves; nothing when the name's holder
+        is another by now."""
+        return self._wake_scan(name, time.time() if now is None else now, environ, token)[0]
+
+    def record_wake(self, name, stems, now=None, count=True) -> None:
+        """This session was woken for `stems`: they wake nobody again, and the wake counts toward the caps.
+        `count=False`: remember `stems` as mail that never wakes, without counting a wake."""
         now = time.time() if now is None else now
         inbox = self.base / "inbox" / name
         unread = {p.stem for p in inbox.glob("*.json")} if inbox.is_dir() else set()
         state = self._wake_state(name)
         seen = sorted((state["seen"] | set(stems)) & unread)[-5 * MAX_UNREAD:]      # read mail needs no memory
-        times = [t for t in state["times"] if 0 <= now - t < 86400] + [now]
+        times = [t for t in state["times"] if 0 <= now - t < 86400] + ([now] if count else [])
         _write_json(self._dir("wake") / (name + ".json"), {"seen": seen, "times": times})
 
-    def reserve_wake(self, name, now=None, environ=None):
+    def reserve_wake(self, name, now=None, environ=None, token=None):
         """(stems, time) when `name` should be woken now, with the wake ALREADY recorded; else None. Checking and
         recording happen under one lock, before anyone is woken: a record that cannot be written wakes nobody, so
-        no failure can lead to a wake the limits never saw."""
+        no failure can lead to a wake the limits never saw. Mail that will never wake (an earlier holder's) is
+        remembered too, so it is not opened again at every look."""
         reserved = None
         try:
             with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
-                stems = self.wake_due(name, now=now, environ=environ)
+                stamp = time.time() if now is None else now
+                stems, never = self._wake_scan(name, stamp, environ, token)
                 if stems:
-                    stamp = time.time() if now is None else now
-                    self.record_wake(name, stems, stamp)
+                    self.record_wake(name, stems + never, stamp)
                     reserved = (stems, stamp)
+                elif never:
+                    self.record_wake(name, never, stamp, count=False)
         except (TimeoutError, OSError):                     # an unlock that failed after the record changes nothing
             pass
         return reserved
 
     def release_wake(self, name, reserved) -> None:
-        """The wake that was reserved did not happen (the command that delivers it failed): forget it, so the mail
+        """The wake that was reserved did not happen (its command could not even start): forget it, so the mail
         can wake later and no cap is spent. If this cannot be written the reservation stands: one wake is lost,
         and the mail still shows at the session's next turn."""
         stems, stamp = reserved
@@ -748,26 +764,32 @@ class Mailbox:
         except (TimeoutError, OSError):
             pass
 
-    def claim_wake(self, name, now=None, environ=None) -> str:
+    def claim_wake(self, name, now=None, environ=None, token=None) -> str:
         """The wake line when `name` should be woken now, else "". One batch of unread mail is claimed once,
         whoever asks."""
-        return WAKE_LINE.format(name=name) if self.reserve_wake(name, now=now, environ=environ) else ""
+        reserved = self.reserve_wake(name, now=now, environ=environ, token=token)
+        return WAKE_LINE.format(name=name) if reserved else ""
 
 
-def wake_enabled(environ=None, base=None) -> bool:
-    """False when MODDING_HARNESS_MAILBOX_WAKE says off in this process, or <store>/wake/OFF exists. The file is the
-    switch that reaches everything at once: a server under Codex's background server keeps the environment that
-    server started with. A switch that cannot be looked at counts as off."""
+def wake_switch(environ=None, base=None) -> str:
+    """"on", "off", or "unknown" when the switch file cannot be looked at just now. Off: MODDING_HARNESS_MAILBOX_WAKE
+    says so in this process, or <store>/wake/OFF exists. The file is the switch that reaches everything at once: a
+    server under Codex's background server keeps the environment that server started with."""
     value = str((os.environ if environ is None else environ).get(WAKE_ENV, "")).strip().lower()
     if value in ("off", "0", "false", "no", "disable", "disabled"):
-        return False
+        return "off"
     try:
         os.lstat(str(Path(base if base is not None else home()) / "wake" / WAKE_OFF_FILE))
     except FileNotFoundError:
-        return True
+        return "on"
     except OSError:
-        return False
-    return False
+        return "unknown"
+    return "off"
+
+
+def wake_enabled(environ=None, base=None) -> bool:
+    """True only when the switch is known to be on: one that cannot be looked at wakes nobody."""
+    return wake_switch(environ, base) == "on"
 
 
 def set_wake(on: bool, base=None) -> None:
@@ -827,6 +849,8 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
         if not name:
             return 0, ""
         token = (box.record(name) or {}).get("token")
+        if not isinstance(token, str):
+            return 0, ""                                    # before naming itself: it would evict the holder for nothing
         mine = uuid.uuid4().hex
         turn = box._dir("wake") / (name + ".turn")
         _write_json(turn, {"waiter": mine})
@@ -837,25 +861,29 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
                 attempt.__enter__()
                 held = attempt
                 break
-            except TimeoutError:
+            except (TimeoutError, OSError):                 # busy, or not openable just now: its name stands, so stay
                 if _newer_waiter(turn, mine):
                     return 0, ""
                 sleep(poll)
         if held is None:
             return 0, ""
-        result, looks = (0, ""), 0
+        result, looks, gone = (0, ""), 0, 0
         try:
             while clock() < deadline:
-                if _newer_waiter(turn, mine) or not box.live(name) or not wake_enabled(environ, box.base):
+                switch = wake_switch(environ, box.base)
+                if _newer_waiter(turn, mine) or switch == "off":
                     break
-                mail = (box.base / "pending" / name).exists()
+                gone = 0 if box.live(name) else gone + 1
+                if gone >= 2:                               # twice running: one failed look is not an ended session
+                    break
                 looks += 1
+                mail = not gone and switch == "on" and (box.base / "pending" / name).exists()
                 if mail or looks % 10 == 1:                 # the record is read rarely: its writer replaces the file
                     record = box.record(name)
                     if record is not None and record.get("token") != token:
                         break                               # another session holds the name now
                 if mail:
-                    line = box.claim_wake(name, environ=environ)
+                    line = box.claim_wake(name, environ=environ, token=token)
                     if line:
                         result = (WAKE_EXIT, line)
                         break
@@ -879,18 +907,21 @@ def codex_program(host):
     return path if path and os.path.basename(path).lower() in ("codex", "codex.exe") else None
 
 
-def codex_queue(thread: str, line: str, program, run=None) -> bool:
+def codex_queue(thread: str, line: str, program, run=None) -> str:
     """`codex queue --thread <id> --message <line>`: Codex's own way to hand a message to a conversation; an idle
-    one then starts a turn (measured, codex-cli 0.179.0). Hidden, bounded, reads no input. True only when the
-    command ran and exited 0; never raises."""
+    one then starts a turn (measured, codex-cli 0.179.0). Hidden, bounded, reads no input. Returns QUEUED (exit 0),
+    NOT_STARTED (the program could not be started: nothing was sent), or UNSURE (it started and then timed out or
+    exited non-zero: Codex may have taken the message all the same). Never raises."""
     try:
         done = (run or subprocess.run)(
             [program, "queue", "--thread", thread, "--message", line], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
             creationflags=0x08000000 if os.name == "nt" else 0)            # CREATE_NO_WINDOW
-        return getattr(done, "returncode", 1) == 0
-    except Exception:                                       # noqa: BLE001 -- a failed wake leaves the hook notice
-        return False
+        return QUEUED if getattr(done, "returncode", 1) == 0 else UNSURE
+    except OSError:
+        return NOT_STARTED
+    except Exception:                                       # noqa: BLE001 -- a timeout, or anything after the start
+        return UNSURE
 
 
 class Session:
@@ -1026,6 +1057,7 @@ class Server:
         self.host, self.waker = "", None
         self._program, self._retry_after, self._last_call = None, 0.0, None
         self._woke_at, self._answered = None, True
+        self._turn, self._turn_at_wake, self._expecting, self._woken_turns = None, None, False, []
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1054,16 +1086,18 @@ class Server:
 
     def _start_waker(self) -> None:
         """Codex has no hook that can wake an idle conversation; its own `queue` command can. Claude Code is woken
-        by its turn-end hook instead (`wait_for_mail`)."""
-        if self.waker is None and wake_enabled(base=self.box.base):
+        by its turn-end hook instead (`wait_for_mail`). Started whatever the switch says: each look checks it, so
+        `wake on` reaches a server that started while waking was off."""
+        if self.waker is None:
             self.waker = _Waker(self)
             self.waker.start()
 
     def wake_once(self, queue=codex_queue, program=False, now=None, clock=time.monotonic) -> bool:
-        """Queue one wake to this Codex conversation when it has mail to be woken for; True when Codex took it.
-        The wake is recorded BEFORE the command runs and taken back when the command fails, so no failure can wake
-        without the limits seeing it. Nothing is tried while the conversation is unknown (no tool call yet), it
-        has been silent for CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, or a failure is recent."""
+        """Queue one wake to this Codex conversation when it has mail to be woken for; True when a wake was (or
+        may have been) handed to Codex. The wake is recorded BEFORE the command runs. It is taken back only when the
+        command could not even start; a command that started and then failed or timed out may have delivered the
+        message, so its wake stays counted. Nothing is tried while the conversation is unknown (no tool call yet),
+        it has been silent for CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, or a failure is recent."""
         session = self.session
         thread = session._meta.get("session_id") if session is not None else None
         if not thread or not (self.box.base / "pending" / session.name).exists():
@@ -1083,12 +1117,19 @@ class Server:
         reserved = self.box.reserve_wake(session.name, now=now)
         if not reserved:
             return False
-        if queue(thread, WAKE_LINE.format(name=session.name), program):
-            self._woke_at, self._answered = at, False
+        before = (self._woke_at, self._answered, self._turn_at_wake, self._expecting)
+        # Marked as woken BEFORE the command runs: the woken turn's first call can arrive while it is still exiting.
+        self._woke_at, self._answered, self._turn_at_wake, self._expecting = at, False, self._turn, True
+        outcome = queue(thread, WAKE_LINE.format(name=session.name), program)
+        if outcome == QUEUED:
             return True
-        self.box.release_wake(session.name, reserved)
         self._retry_after = at + CODEX_RETRY_S
-        return False
+        if outcome == NOT_STARTED:
+            self.box.release_wake(session.name, reserved)
+            self._woke_at, self._answered, self._turn_at_wake, self._expecting = before
+            self._program = None                            # moved or updated away: look it up again next time
+            return False
+        return True                                         # UNSURE: Codex may have it, so it stays counted
 
     def close(self) -> None:
         if self.waker is not None:
@@ -1096,31 +1137,51 @@ class Server:
         if self.session is not None:
             self.session.close()
 
+    def _is_woken_turn(self, turn_id, at) -> bool:
+        """True when this tool call belongs to a turn that a wake started. Codex names the turn in each call: the
+        first turn it names after a wake, other than the one seen before it, is that wake's turn, however long it
+        runs and whatever is queued after it. A call that names no turn is taken for a woken turn while the last
+        wake is younger than WAKE_WINDOW_S."""
+        if self._woke_at is None:
+            return False
+        if not isinstance(turn_id, str) or not turn_id:
+            return at - self._woke_at < WAKE_WINDOW_S
+        if turn_id in self._woken_turns:
+            return True
+        if self._expecting and turn_id != self._turn_at_wake and at - self._woke_at < WAKE_WINDOW_S:
+            self._expecting = False
+            self._woken_turns = (self._woken_turns + [turn_id])[-50:]
+            return True
+        return False
+
     def _note_conversation(self, meta, clock=time.monotonic) -> None:
         """Codex names the conversation in every tool call's `_meta` (measured, codex-cli 0.179.0). Codex is known
         by that metadata as well as by its client name, so a renamed client is still a Codex session everywhere.
-        A call made within WAKE_WINDOW_S of a wake belongs to the woken turn: it answers the wake, but it does not
-        count as the conversation being in use, or every wake would keep a windowless conversation wakeable."""
+        A call from the turn a wake started answers the wake, but it does not count as the conversation being in
+        use, or every wake would keep a conversation nobody is looking at wakeable. Never raises."""
         if self.host == "claude":                            # its session id is its own, whatever a call carries
             return
         meta = meta if isinstance(meta, dict) else {}
         turn = meta.get("x-codex-turn-metadata")
-        recognised = self.host != "codex" and isinstance(turn, dict)
-        if self.host != "codex" and not recognised:
+        turn = turn if isinstance(turn, dict) else None
+        if self.host != "codex" and turn is None:
             return
-        self.host = "codex"
         at = clock()
-        if self._woke_at is None or at - self._woke_at >= WAKE_WINDOW_S:
+        turn_id = turn.get("turn_id") if turn else None
+        if not self._is_woken_turn(turn_id, at):
             self._last_call = at
+        if isinstance(turn_id, str) and turn_id:
+            self._turn = turn_id
         self._answered = True
-        thread = meta.get("threadId") or (turn.get("thread_id") if isinstance(turn, dict) else None)
+        thread = meta.get("threadId") or (turn.get("thread_id") if turn else None)
         if not (isinstance(thread, str) and _THREAD_RE.match(thread)):
             thread = None
         known = self.session._meta.get("session_id")
-        if (thread and thread != known) or recognised:
+        if (thread and thread != known) or self.host != "codex":
             try:
                 self.session.set_session_id(thread or known, host="codex")
-            except OSError:                                  # the tool call still answers
+                self.host = "codex"                          # only once its record says so
+            except (OSError, ValueError):                    # the tool call still answers; the next one tries again
                 pass
         self._start_waker()
 
