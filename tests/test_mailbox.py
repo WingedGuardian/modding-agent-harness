@@ -1,4 +1,5 @@
 """Messages between agent sessions on one machine (modding_harness.mailbox): the store, liveness and the notice."""
+import contextlib
 import json
 import os
 import subprocess
@@ -21,6 +22,10 @@ class StoreCase(unittest.TestCase):
         self.base = Path(self._tmp.name) / "mailbox"
         self.box = mailbox.Mailbox(self.base)
         self.addCleanup(self._tmp.cleanup)
+        env = mock.patch.dict(os.environ)                   # a machine with waking switched off must not fail these
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(mailbox.WAKE_ENV, None)
 
     def join(self, name, **kw):
         session = self.box.join(name, host=kw.get("host", "claude"), project=kw.get("project", "C:/game"),
@@ -539,15 +544,23 @@ class WakeClaims(StoreCase):
     def setUp(self):
         super().setUp()
         self.alice, self.bob = self.join("claude-skyrim"), self.join("codex-souls")
-        self.later = time.time() + mailbox.WAKE_GRACE_S + 1          # past the grace fresh mail gets
+        self.grace(0)                                        # the two grace tests set it themselves
+
+    def grace(self, seconds):
+        patch = mock.patch.object(mailbox, "WAKE_GRACE_S", seconds)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def claim(self, at=None, **kw):
-        return self.box.claim_wake("codex-souls", now=self.later if at is None else at, **kw)
+        return self.box.claim_wake("codex-souls", now=time.time() if at is None else at, **kw)
+
+    def state(self):
+        return json.loads((self.base / "wake" / "codex-souls.json").read_text(encoding="utf-8"))
 
     def test_unread_mail_is_claimed_once(self):
         self.alice.send("codex-souls", "the build passed")
         self.assertIn("(codex-souls)", self.claim())
-        self.assertEqual(self.claim(self.later + 5), "")
+        self.assertEqual(self.claim(), "")
 
     def test_the_line_carries_no_mail_text_and_no_sender_and_says_who_sent_it(self):
         """Codex shows a queued wake as a user message, so nothing another agent wrote may be in it."""
@@ -562,27 +575,37 @@ class WakeClaims(StoreCase):
         self.alice.send("codex-souls", "one")
         self.assertTrue(self.claim())
         self.alice.send("codex-souls", "two")
-        self.assertTrue(self.claim(self.later + 60))
+        self.assertTrue(self.claim())
 
     def test_no_unread_mail_claims_nothing(self):
         self.assertEqual(self.claim(), "")
 
     def test_mail_younger_than_the_grace_is_left_alone(self):
+        self.grace(10)
         self.alice.send("codex-souls", "fresh")
-        self.assertEqual(self.claim(time.time()), "")
-        self.assertTrue(self.claim())
+        self.assertEqual(self.claim(), "")
+        self.assertTrue(self.claim(time.time() + 11))
 
     def test_a_steady_sender_cannot_postpone_the_wake(self):
         """The grace runs from the OLDEST mail not yet woken for, so later mail does not restart it."""
+        self.grace(10)
         self.alice.send("codex-souls", "first")
         first = next((self.base / "inbox" / "codex-souls").glob("*.json"))
         old = time.time() - 60
         os.utime(first, (old, old))
         self.alice.send("codex-souls", "just now")
-        self.assertTrue(self.claim(time.time()))
+        self.assertTrue(self.claim())
+
+    def test_mail_stamped_in_the_future_is_not_held_back(self):
+        self.grace(10)
+        self.alice.send("codex-souls", "sent before the clock stepped back")
+        mail = next((self.base / "inbox" / "codex-souls").glob("*.json"))
+        ahead = time.time() + 3600
+        os.utime(mail, (ahead, ahead))
+        self.assertTrue(self.claim())
 
     def test_the_window_cap_stops_wakes_and_lifts_after_the_window(self):
-        start = self.later
+        start = time.time()
         for n in range(mailbox.WAKE_CAP):
             self.alice.send("codex-souls", "m{}".format(n))
             self.assertTrue(self.claim(start + n), n)
@@ -591,7 +614,7 @@ class WakeClaims(StoreCase):
         self.assertTrue(self.claim(start + mailbox.WAKE_WINDOW_S + 1))
 
     def test_the_day_cap_stops_two_agents_answering_each_other_all_day(self):
-        start, step = self.later, mailbox.WAKE_WINDOW_S // mailbox.WAKE_CAP + 1     # never trips the window cap
+        start, step = time.time(), mailbox.WAKE_WINDOW_S // mailbox.WAKE_CAP + 1     # never trips the window cap
         for n in range(mailbox.WAKE_DAY_CAP):
             self.alice.send("codex-souls", "m{}".format(n))
             self.assertTrue(self.claim(start + n * step), n)
@@ -603,7 +626,7 @@ class WakeClaims(StoreCase):
 
     def test_the_off_switch_in_the_environment_claims_nothing(self):
         self.alice.send("codex-souls", "x")
-        for value in ("off", "OFF", "0", "false", "no"):
+        for value in ("off", "OFF", "0", "false", "no", "disabled"):
             self.assertEqual(self.claim(environ={mailbox.WAKE_ENV: value}), "", value)
         self.assertTrue(self.claim(environ={mailbox.WAKE_ENV: "on"}))
 
@@ -616,35 +639,114 @@ class WakeClaims(StoreCase):
         mailbox.set_wake(True, self.base)
         self.assertTrue(self.claim(environ={}))
 
-    def test_a_damaged_state_file_counts_as_no_history(self):
+    def test_an_off_switch_that_is_a_folder_is_still_off_and_can_be_turned_on(self):
+        (self.base / "wake" / mailbox.WAKE_OFF_FILE).mkdir(parents=True)
+        self.assertFalse(mailbox.wake_enabled({}, self.base))
+        mailbox.set_wake(True, self.base)
+        self.assertTrue(mailbox.wake_enabled({}, self.base))
+
+    def test_an_off_switch_that_cannot_be_looked_at_counts_as_off(self):
+        with mock.patch.object(mailbox.os, "lstat", side_effect=PermissionError("denied")):
+            self.assertFalse(mailbox.wake_enabled({}, self.base))
+
+    def test_a_state_file_that_is_not_a_history_counts_as_none(self):
         self.alice.send("codex-souls", "x")
         (self.base / "wake").mkdir(exist_ok=True)
         state = self.base / "wake" / "codex-souls.json"
-        for junk in ("{not json", '{"seen": "z", "times": "never"}', '["a"]', '{"newest": "zzzz"}'):
-            state.write_text(junk, encoding="utf-8")
-            self.assertTrue(self.claim(), junk)
+        junk = ("{not json", '{"seen": "z", "times": "never"}', '["a"]', '{"newest": "zzzz"}',
+                '{"seen": [], "times": [1' + "0" * 400 + ', true, "x"]}')
+        for text in junk:
+            state.write_text(text, encoding="utf-8")
+            self.assertTrue(self.claim(), text[:40])
             state.unlink()
+
+    def test_a_state_file_that_cannot_be_read_just_now_wakes_nobody(self):
+        """The history it holds may be a cap: reading it as empty would lift every limit, and save that."""
+        start = time.time()
+        for n in range(mailbox.WAKE_CAP):                    # the session is at its cap
+            self.alice.send("codex-souls", "m{}".format(n))
+            self.assertTrue(self.claim(start + n))
+        self.alice.send("codex-souls", "one more")
+        real, reads = mailbox.Mailbox._wake_state, []
+
+        def busy_once(box, name):
+            reads.append(name)
+            if len(reads) == 1:
+                raise PermissionError("in use")
+            return real(box, name)
+
+        with mock.patch.object(mailbox.Mailbox, "_wake_state", busy_once):
+            self.assertEqual(self.claim(start + mailbox.WAKE_CAP), "")
+        self.assertEqual(len(self.state()["times"]), mailbox.WAKE_CAP)
+
+    def test_a_wake_that_cannot_be_recorded_does_not_happen(self):
+        self.alice.send("codex-souls", "x")
+        with mock.patch.object(mailbox, "_write_json", side_effect=OSError("disk full")):
+            self.assertIsNone(self.box.reserve_wake("codex-souls"))
         self.assertTrue(self.claim())
-        self.assertEqual(self.claim(self.later + 1), "")
+
+    def test_a_recorded_wake_is_delivered_even_when_the_unlock_fails(self):
+        self.alice.send("codex-souls", "x")
+
+        @contextlib.contextmanager
+        def unlock_fails(path, wait=5.0):
+            yield
+            raise OSError("unlock failed")
+
+        with mock.patch.object(mailbox.locking, "exclusive", unlock_fails):
+            self.assertTrue(self.claim())
+        self.assertEqual(len(self.state()["times"]), 1)
+
+    def test_a_busy_state_lock_claims_nothing(self):
+        self.alice.send("codex-souls", "x")
+
+        @contextlib.contextmanager
+        def busy(path, wait=5.0):
+            raise TimeoutError("busy")
+            yield                                            # pragma: no cover
+
+        with mock.patch.object(mailbox.locking, "exclusive", busy):
+            self.assertEqual(self.claim(), "")
+
+    def test_a_released_wake_is_forgotten_whole(self):
+        self.alice.send("codex-souls", "x")
+        reserved = self.box.reserve_wake("codex-souls")
+        self.assertTrue(reserved)
+        self.box.release_wake("codex-souls", reserved)
+        self.assertEqual(self.state(), {"seen": [], "times": []})
+        self.assertTrue(self.claim())
 
     def test_wake_times_in_the_future_do_not_count_toward_a_cap(self):
         self.alice.send("codex-souls", "x")
         (self.base / "wake").mkdir(exist_ok=True)
         (self.base / "wake" / "codex-souls.json").write_text(
-            json.dumps({"seen": [], "times": [self.later + 10 ** 6] * 50}), encoding="utf-8")
+            json.dumps({"seen": [], "times": [time.time() + 10 ** 6] * 50}), encoding="utf-8")
         self.assertTrue(self.claim())
 
     def test_a_mail_file_named_far_in_the_future_does_not_hide_later_mail(self):
-        """Mail is remembered by name, not by order: a clock step back, or a crafted name, hides nothing."""
+        """Mail is remembered by name, not by order."""
         inbox = self.base / "inbox" / "codex-souls"
         self.alice.send("codex-souls", "real")
-        crafted = inbox / "99999999999999999999-aaaaaaaaaaaa.json"
-        crafted.write_text(json.dumps({"from": "x", "to": "codex-souls", "text": "t", "sent": "now"}), encoding="utf-8")
-        old = time.time() - 60
-        os.utime(crafted, (old, old))
+        (inbox / "99999999999999999999-aaaaaaaaaaaa.json").write_text(
+            json.dumps({"from": "x", "to": "codex-souls", "text": "t", "sent": "now"}), encoding="utf-8")
         self.assertTrue(self.claim())
         self.alice.send("codex-souls", "sent after the crafted one")
-        self.assertTrue(self.claim(self.later + 30))
+        self.assertTrue(self.claim())
+
+    def test_mail_for_an_earlier_holder_of_the_name_wakes_nobody(self):
+        """It is shown as background at the next turn; it is not a reason to start one."""
+        self.bob.close()
+        self.alice.send("codex-souls", "sent while nobody held the name")
+        self.join("codex-souls")
+        self.assertEqual(self.claim(), "")
+        self.alice.send("codex-souls", "for the session that holds it now")
+        self.assertTrue(self.claim())
+
+    def test_a_file_that_is_not_a_message_wakes_nobody(self):
+        inbox = self.base / "inbox" / "codex-souls"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "00000000000000000001-junk.json").write_text("[not a message", encoding="utf-8")
+        self.assertEqual(self.claim(), "")
 
     def test_only_one_of_many_claimers_at_once_gets_the_wake(self):
         self.alice.send("codex-souls", "x")
@@ -667,9 +769,8 @@ class WakeClaims(StoreCase):
         self.assertTrue(self.claim())
         self.bob.read()
         self.alice.send("codex-souls", "two")
-        self.assertTrue(self.claim(self.later + 60))
-        seen = json.loads((self.base / "wake" / "codex-souls.json").read_text(encoding="utf-8"))["seen"]
-        self.assertEqual(len(seen), 1)
+        self.assertTrue(self.claim())
+        self.assertEqual(len(self.state()["seen"]), 1)
 
 
 class WakeStateRetention(StoreCase):
@@ -679,11 +780,12 @@ class WakeStateRetention(StoreCase):
         self.assertTrue(self.box.claim_wake("codex-souls", now=time.time() + mailbox.WAKE_GRACE_S + 1))
         bob.read()
         bob.close()
-        state = self.base / "wake" / "codex-souls.json"
+        state, turn = self.base / "wake" / "codex-souls.json", self.base / "wake" / "codex-souls.turn"
+        turn.write_text("{}", encoding="utf-8")
         self.assertTrue(state.is_file())
         self.box.prune(now=time.time() + (mailbox.RECORD_KEEP_DAYS + 1) * 86400)
         self.assertIsNone(self.box.record("codex-souls"))
-        self.assertFalse(state.exists())
+        self.assertFalse(state.exists() or turn.exists())
 
 
 class WaitingForMail(StoreCase):
@@ -744,19 +846,20 @@ class WaitingForMail(StoreCase):
             "first", self.wait(max_seconds=30, sleep=first_sleep)))
         first.start()
         self.assertTrue(first_looked.wait(10))
-        naps = []
+        sent = []
 
         def second_sleep(seconds):
-            naps.append(seconds)
-            if len(naps) == 2:
-                self.alice.send("claude-skyrim", "for whoever serves the session now")
+            time.sleep(0.01)
+            if "first" in result and not sent:              # only once the older waiter has left
+                sent.append(self.alice.send("claude-skyrim", "for whoever serves the session now"))
 
-        code, _ = self.wait(max_seconds=30, sleep=second_sleep, takeover_wait=10)
+        code, _ = self.wait(max_seconds=30, sleep=second_sleep)
         first.join(10)
         self.assertEqual(code, mailbox.WAKE_EXIT)
         self.assertEqual(result["first"], (0, ""))
 
-    def test_a_holder_that_never_lets_go_leaves_the_newcomer_to_end_quietly(self):
+    def test_a_newcomer_outwaits_a_holder_that_is_slow_to_let_go(self):
+        """If it gave up, the holder would still see the newcomer's name and leave: no waiter at all."""
         holding, release = threading.Event(), threading.Event()
 
         def hold():
@@ -767,12 +870,58 @@ class WaitingForMail(StoreCase):
         holder = threading.Thread(target=hold)
         holder.start()
         self.assertTrue(holding.wait(10))
+        self.alice.send("claude-skyrim", "waiting")
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            if len(naps) == 20:                              # far past any fixed takeover budget
+                release.set()
+                holder.join(10)
+
+        code, _ = self.wait(max_seconds=3600, sleep=sleep)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
+        self.assertGreaterEqual(len(naps), 20)
+
+    def test_a_newcomer_leaves_when_a_still_newer_waiter_names_itself(self):
+        holding, release = threading.Event(), threading.Event()
+
+        def hold():
+            with mailbox.locking.exclusive(self.box._dir("wake") / "claude-skyrim.waiter", wait=5):
+                holding.set()
+                release.wait(20)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(holding.wait(10))
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            mailbox._write_json(self.base / "wake" / "claude-skyrim.turn", {"waiter": "0" * 32})
+
         try:
-            self.alice.send("claude-skyrim", "nobody may wake twice")
-            self.assertEqual(self.wait(max_seconds=30, takeover_wait=0.2), (0, ""))
+            self.assertEqual(self.wait(max_seconds=3600, sleep=sleep), (0, ""))
+            self.assertEqual(len(naps), 1)
         finally:
             release.set()
             holder.join(10)
+
+    def test_a_turn_file_that_names_no_waiter_evicts_nobody(self):
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            turn = self.base / "wake" / "claude-skyrim.turn"
+            if len(naps) == 1:
+                turn.write_text("", encoding="utf-8")        # half-written
+            elif len(naps) == 2:
+                turn.write_text('{"waiter": "not-an-id"}', encoding="utf-8")
+            elif len(naps) == 3:
+                self.alice.send("claude-skyrim", "still served")
+
+        code, _ = self.wait(max_seconds=3600, sleep=sleep)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
 
     def test_a_hook_whose_session_never_joined_ends_quietly(self):
         raw = json.dumps({"session_id": "someone-else"}).encode()
@@ -803,6 +952,35 @@ class WaitingForMail(StoreCase):
 
         self.assertEqual(self.wait(max_seconds=3600, sleep=sleep), (0, ""))
         self.assertEqual(len(naps), 1)
+        self.assertFalse((self.base / "wake" / "claude-skyrim.json").exists())      # nothing was claimed
+
+    def test_a_record_that_cannot_be_read_for_a_moment_does_not_end_the_waiter(self):
+        real, calls = self.box.record, []
+
+        def record(name):
+            calls.append(name)
+            mine = calls.count("claude-skyrim")              # 1: finding the session, 2: its token, 3: the loop
+            return None if name == "claude-skyrim" and mine == 3 else real(name)
+
+        self.alice.send("claude-skyrim", "ready")
+        with mock.patch.object(self.box, "record", record):
+            code, _ = self.wait(max_seconds=5)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
+
+    def test_a_failed_unlock_does_not_change_the_answer(self):
+        self.alice.send("claude-skyrim", "ready")
+        real = mailbox.locking.exclusive
+
+        @contextlib.contextmanager
+        def exclusive(path, wait=5.0):
+            with real(path, wait=wait):
+                yield
+            if str(path).endswith(".waiter"):
+                raise OSError("unlock failed")
+
+        with mock.patch.object(mailbox.locking, "exclusive", exclusive):
+            code, _ = self.wait(max_seconds=5)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
 
     def test_the_off_switch_ends_it_before_it_looks(self):
         self.alice.send("claude-skyrim", "x")
@@ -823,37 +1001,48 @@ class WaitingForMail(StoreCase):
     def test_a_payload_that_is_not_json_ends_quietly(self):
         self.assertEqual(self.wait(b"{nope"), (0, ""))
 
-    def test_after_clear_the_session_is_found_by_its_own_claude_process(self):
-        host = mailbox.process_identity(os.getpid())
+    def by_process(self, chain, sender_target="claude-other"):
+        return self.wait(json.dumps({"session_id": "an-id-no-record-has"}).encode(), chain=chain, max_seconds=5)
+
+    def test_after_clear_the_session_is_found_by_its_own_host_program(self):
+        host, shell = mailbox.process_identity(os.getpid()), {"pid": 5, "start": "ft:1"}
         self.join("claude-other", host_process=host, session_id="before-clear")
         self.alice.send("claude-other", "hi")
-        raw = json.dumps({"session_id": "after-clear"}).encode()
-        code, line = self.wait(raw, chain=[(host, "claude.exe")], max_seconds=5)
-        self.assertEqual(code, mailbox.WAKE_EXIT)
-        self.assertIn("(claude-other)", line)
+        for image in ("claude.exe", "node.exe", "claude"):   # a native install, an npm one, Linux
+            code, line = self.by_process([(shell, "bash.exe"), (host, image)])
+            self.assertEqual(code, mailbox.WAKE_EXIT, image)
+            self.assertIn("(claude-other)", line)
+            self.alice.send("claude-other", "again")
 
     def test_a_claude_started_from_another_sessions_shell_never_serves_its_parent(self):
         """The child has the project's hook but no mailbox session; its PARENT's record matches by ancestry."""
         parent = mailbox.process_identity(os.getpid())
-        child = {"pid": 4, "start": "ft:1"}
+        child, shell = {"pid": 4, "start": "ft:1"}, {"pid": 5, "start": "ft:1"}
         self.join("claude-parent", host_process=parent, session_id="parent-sid")
         self.alice.send("claude-parent", "for the parent only")
-        raw = json.dumps({"session_id": "child-sid"}).encode()
-        chain = [(child, "claude.exe"), ({"pid": 5, "start": "ft:1"}, "bash.exe"), (parent, "claude.exe")]
-        self.assertEqual(self.wait(raw, chain=chain, max_seconds=5), (0, ""))
+        for image in ("claude.exe", "node.exe"):             # whatever the host program is called
+            chain = [(shell, "bash.exe"), (child, image), (shell, "bash.exe"), (parent, image)]
+            self.assertEqual(self.by_process(chain), (0, ""), image)
+        self.assertFalse((self.base / "wake" / "claude-parent.turn").exists())      # its waiter was not evicted
+
+    def test_with_no_host_program_in_sight_only_the_session_id_matches(self):
+        """macOS gives no process table: the chain holds nothing but shells and interpreters."""
+        host = mailbox.process_identity(os.getpid())
+        self.join("claude-other", host_process=host, session_id="before-clear")
+        self.alice.send("claude-other", "hi")
+        self.assertEqual(self.by_process([(host, "python.exe")]), (0, ""))
+        self.assertEqual(self.by_process([]), (0, ""))
 
     def test_a_codex_session_is_never_served_by_this_waiter(self):
         host = mailbox.process_identity(os.getpid())
         me = self.join("claude-skyrim-2")
         self.join("codex-here", host="codex", host_process=host)
         me.send("codex-here", "codex is woken by its own server")
-        raw = json.dumps({"session_id": "unknown"}).encode()
-        self.assertEqual(self.wait(raw, chain=[(host, "codex.exe")], max_seconds=5), (0, ""))
+        self.assertEqual(self.by_process([(host, "codex.exe")]), (0, ""))
 
     def test_the_command_exits_with_the_wake_code_and_prints_the_line(self):
         self.alice.send("claude-skyrim", "ready")
         env = dict(os.environ, MODDING_HARNESS_MAILBOX_DIR=str(self.base), PYTHONPATH=str(ROOT))
-        env.pop(mailbox.WAKE_ENV, None)
         script = ("import sys; from modding_harness import mailbox; mailbox.WAKE_GRACE_S = 0; "
                   "sys.exit(mailbox.main(['wait', '--max-seconds', '5']))")
         done = subprocess.run([sys.executable, "-B", "-c", script], input=self.raw, capture_output=True, env=env,
@@ -863,7 +1052,6 @@ class WaitingForMail(StoreCase):
 
     def test_the_wake_command_turns_waking_off_and_on_for_the_store(self):
         env = dict(os.environ, MODDING_HARNESS_MAILBOX_DIR=str(self.base), PYTHONPATH=str(ROOT))
-        env.pop(mailbox.WAKE_ENV, None)
 
         def wake(state):
             return subprocess.run([sys.executable, "-B", "-m", "modding_harness.mailbox", "wake", state],
@@ -907,6 +1095,20 @@ class CodexConversations(StoreCase):
         server = self.server("some-future-codex-client")
         self.call(server, {"x-codex-turn-metadata": {"thread_id": self.THREAD}, "threadId": self.THREAD})
         self.assertEqual(self.box.record(server.session.name)["session_id"], self.THREAD)
+
+    def test_a_renamed_codex_client_is_a_codex_session_everywhere(self):
+        """Its record must say codex, or the rules that keep conversations under one process apart never apply."""
+        server = self.server("some-future-codex-client")
+        self.assertNotEqual(self.box.record(server.session.name)["host"], "codex")
+        self.call(server, {"x-codex-turn-metadata": {"thread_id": self.THREAD}})
+        self.assertEqual(self.box.record(server.session.name)["host"], "codex")
+        self.assertEqual(server.host, "codex")
+
+    def test_a_host_that_is_not_codex_is_left_alone_when_it_sends_a_thread_id(self):
+        server = self.server("opencode")
+        self.call(server, {"threadId": self.THREAD})
+        self.assertIsNone(self.box.record(server.session.name)["session_id"])
+        self.assertIsNone(server.waker)
 
     def test_an_id_that_is_not_a_plain_token_is_not_recorded(self):
         server = self.server()
@@ -992,7 +1194,7 @@ class CodexWake(StoreCase):
         self.queued, self.answer = [], True
 
     def tool_call(self, thread="thread-1"):
-        with mock.patch.object(mailbox, "wake_enabled", return_value=False):
+        with mock.patch.object(mailbox.Server, "_start_waker"):
             self.server._note_conversation({"threadId": thread}, clock=lambda: self.now)
 
     def queue(self, thread, line, program):
@@ -1001,6 +1203,10 @@ class CodexWake(StoreCase):
 
     def wake(self, program="codex-program"):
         return self.server.wake_once(queue=self.queue, program=program, clock=lambda: self.now)
+
+    def times(self):
+        state = self.base / "wake" / (self.name + ".json")
+        return json.loads(state.read_text(encoding="utf-8"))["times"] if state.exists() else []
 
     def test_mail_for_a_named_conversation_is_queued_to_it_once(self):
         self.tool_call()
@@ -1013,28 +1219,66 @@ class CodexWake(StoreCase):
     def test_a_conversation_that_never_called_a_tool_cannot_be_woken(self):
         self.alice.send(self.name, "ready")
         self.assertFalse(self.wake())
-        self.assertEqual(self.queued, [])
+        self.assertEqual((self.queued, self.times()), ([], []))
         self.tool_call()
         self.assertTrue(self.wake())                               # and the wake was not used up meanwhile
 
-    def test_without_a_codex_program_the_wake_is_not_used_up(self):
+    def test_without_a_codex_program_nothing_is_used_up_and_the_next_look_waits(self):
         self.tool_call()
         self.alice.send(self.name, "ready")
         self.assertFalse(self.wake(program=None))
-        self.assertEqual(self.queued, [])
+        self.assertEqual((self.queued, self.times()), ([], []))
+        self.assertFalse(self.wake())                               # not every two seconds
+        self.now += mailbox.CODEX_RETRY_S + 1
         self.assertTrue(self.wake())
+
+    def test_the_hosting_program_is_looked_up_until_found_and_then_kept(self):
+        self.tool_call()
+        self.alice.send(self.name, "ready")
+        with mock.patch.object(mailbox, "codex_program", side_effect=[None, "C:/codex.exe"]) as lookup:
+            self.assertFalse(self.server.wake_once(queue=self.queue, clock=lambda: self.now))
+            self.now += mailbox.CODEX_RETRY_S + 1
+            self.assertTrue(self.server.wake_once(queue=self.queue, clock=lambda: self.now))
+            self.tool_call()
+            self.alice.send(self.name, "more")
+            self.assertTrue(self.server.wake_once(queue=self.queue, clock=lambda: self.now))
+            self.assertEqual(lookup.call_count, 2)
+        self.assertEqual([p for _, _, p in self.queued], ["C:/codex.exe", "C:/codex.exe"])
 
     def test_a_queue_command_that_failed_uses_nothing_up_and_is_retried_later_not_at_once(self):
         self.tool_call()
         self.alice.send(self.name, "ready")
         self.answer = False
         self.assertFalse(self.wake())
+        self.assertEqual(self.times(), [])                          # no cap was spent on a wake that did not happen
         self.assertFalse(self.wake())
         self.assertEqual(len(self.queued), 1)                       # no command every two seconds
         self.answer = True
         self.now += mailbox.CODEX_RETRY_S + 1
         self.assertTrue(self.wake())
-        self.assertEqual(len(self.queued), 2)
+        self.assertEqual((len(self.queued), len(self.times())), (2, 1))
+
+    def test_a_wake_that_cannot_be_recorded_is_never_queued(self):
+        """Recorded first: a failed record after a queued wake would wake again every look, past every limit."""
+        self.tool_call()
+        self.alice.send(self.name, "ready")
+        with mock.patch.object(mailbox, "_write_json", side_effect=OSError("disk full")):
+            self.assertFalse(self.wake())
+        self.assertEqual(self.queued, [])
+
+    def test_one_wake_at_a_time_until_the_conversation_answers(self):
+        """The woken turn reads all the mail; more queued wakes would arrive as turns with nothing to read."""
+        self.tool_call()
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.alice.send(self.name, "two")
+        self.assertFalse(self.wake())
+        self.tool_call()                                            # the woken turn called a tool
+        self.assertTrue(self.wake())
+        self.alice.send(self.name, "three")
+        self.assertFalse(self.wake())
+        self.now += mailbox.CODEX_RETRY_S + 1                       # or it never answered: try once more
+        self.assertTrue(self.wake())
 
     def test_a_conversation_silent_for_too_long_is_not_woken(self):
         """One left loaded in Codex's background server has no window to show its turns."""
@@ -1044,6 +1288,29 @@ class CodexWake(StoreCase):
         self.assertFalse(self.wake())
         self.assertEqual(self.queued, [])
         self.tool_call()                                            # it is in use again
+        self.assertTrue(self.wake())
+
+    def test_a_woken_turns_own_tool_calls_do_not_keep_the_conversation_wakeable(self):
+        """Or mail arriving every few hours would wake a conversation nobody is looking at, without end."""
+        self.tool_call()                                            # the user's last use, at 1000
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 60
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += 5
+        self.tool_call()                                            # the woken turn reads its mail
+        self.now += 120                                             # past the user's last use + the limit
+        self.alice.send(self.name, "two")
+        self.assertFalse(self.wake())
+        self.assertEqual(len(self.queued), 1)
+
+    def test_a_call_long_after_a_wake_counts_as_use_again(self):
+        self.tool_call()
+        self.alice.send(self.name, "one")
+        self.assertTrue(self.wake())
+        self.now += mailbox.WAKE_WINDOW_S + 1
+        self.tool_call()                                            # not the woken turn any more: the user is back
+        self.now += mailbox.CODEX_WAKE_ACTIVE_S - 60
+        self.alice.send(self.name, "two")
         self.assertTrue(self.wake())
 
     def test_the_off_file_stops_a_running_servers_wakes(self):
@@ -1083,31 +1350,33 @@ class CodexWake(StoreCase):
 
         self.assertFalse(mailbox.codex_queue("thread-1", "LINE", program="codex", run=missing))
 
-    def test_the_hosting_codex_program_is_used_when_it_is_codex(self):
-        with mock.patch.object(mailbox, "process_path", return_value="C:/x/bin/codex.exe"):
-            self.assertEqual(mailbox.codex_program({"pid": 1}, which=lambda name: None), "C:/x/bin/codex.exe")
-
-    def test_a_host_that_is_not_codex_falls_back_to_path_except_on_windows(self):
-        """On Windows a PATH search also looks in the current folder, and npm installs only a .cmd shim."""
-        with mock.patch.object(mailbox, "process_path", return_value="C:/x/node.exe"):
-            found = mailbox.codex_program({"pid": 1}, which=lambda name: "/usr/bin/codex")
-        self.assertEqual(found, None if os.name == "nt" else "/usr/bin/codex")
+    def test_only_the_hosting_program_is_used_and_only_when_it_is_codex(self):
+        """Nothing is searched for: a PATH search on Windows also looks in the current folder."""
+        for path, wanted in (("C:/x/bin/codex.exe", "C:/x/bin/codex.exe"), ("/opt/codex/bin/codex", "/opt/codex/bin/codex"),
+                             ("C:/x/node.exe", None), (None, None)):
+            with mock.patch.object(mailbox, "process_path", return_value=path):
+                self.assertEqual(mailbox.codex_program({"pid": 1}), wanted, path)
+        self.assertIsNone(mailbox.codex_program(None))
 
     def test_a_running_programs_path_is_found(self):
         path = mailbox.process_path(os.getpid())
         if sys.platform == "win32" or sys.platform.startswith("linux"):
-            self.assertTrue(os.path.samefile(path, sys.executable), path)
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertTrue(os.path.basename(path).lower().startswith(("python", "pypy")), path)
         self.assertIsNone(mailbox.process_path("not a pid"))
+
+    def test_a_shell_between_a_server_and_its_host_is_not_the_host(self):
+        for shell in ("bash.exe", "sh.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "bash", "zsh"):
+            self.assertIn(shell, mailbox.LAUNCHERS)
 
     def test_only_a_codex_session_with_waking_on_gets_a_waker_and_closing_stops_it(self):
         self.assertIsNone(self.server.waker)                        # waking was off in setUp
         for client, wanted in (("codex-mcp-client", True), ("claude-code", False)):
             server = mailbox.Server(self.box, "skyrim", "C:/game")
-            with mock.patch.dict(os.environ, {mailbox.WAKE_ENV: "on"}):
-                server.on_initialize({"clientInfo": {"name": client}})
-                first = server.waker
-                server.on_initialize({"clientInfo": {"name": client}})          # a second initialize
-                server.call("sessions", {}, {"threadId": "thread-9"})
+            server.on_initialize({"clientInfo": {"name": client}})
+            first = server.waker
+            server.on_initialize({"clientInfo": {"name": client}})              # a second initialize
+            server.call("sessions", {}, {"threadId": "thread-9"})
             try:
                 self.assertEqual(first is not None, wanted, client)
                 self.assertIs(server.waker, first)                  # never a second one
@@ -1118,10 +1387,28 @@ class CodexWake(StoreCase):
     def test_the_off_file_keeps_the_waker_from_starting(self):
         mailbox.set_wake(False, self.base)
         server = mailbox.Server(self.box, "skyrim", "C:/game")
-        with mock.patch.dict(os.environ, {mailbox.WAKE_ENV: "on"}):
-            server.on_initialize({"clientInfo": {"name": "codex-mcp-client"}})
+        server.on_initialize({"clientInfo": {"name": "codex-mcp-client"}})
         self.addCleanup(server.close)
         self.assertIsNone(server.waker)
+
+    def test_the_waker_keeps_looking_after_a_look_that_raised(self):
+        looks = []
+
+        class Flaky:
+            def wake_once(self):
+                looks.append(1)
+                raise RuntimeError("one bad look")
+
+        with mock.patch.object(mailbox, "WAKE_POLL_S", 0.01):
+            waker = mailbox._Waker(Flaky())
+            waker.start()
+            deadline = time.time() + 10
+            while len(looks) < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            alive = waker.is_alive()
+            waker.stop()
+        self.assertGreaterEqual(len(looks), 3)
+        self.assertTrue(alive)
 
 
 class Processes(unittest.TestCase):
