@@ -63,6 +63,23 @@ class Protocol(unittest.TestCase):
         self.assertEqual(replies[1]["result"]["tools"], TOOLS)
         self.assertEqual(replies[2]["result"], {"content": [{"type": "text", "text": "ECHO:hi"}], "isError": False})
 
+    def test_a_server_that_asks_for_it_gets_the_requests_meta(self):
+        """Codex names the conversation in `_meta` of every tools/call; a server opts in to see it."""
+        seen = []
+
+        def call_with_meta(tool, args, meta):
+            seen.append(meta)
+            return "ok"
+
+        import io as _io
+        stdin = _io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "echo", "arguments": {}, "_meta": {"threadId": "t-1"}}}) + "\n" + json.dumps(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo", "_meta": "bad"}}) +
+            "\n").encode())
+        mcp_stdio.run({"name": "t", "version": "0"}, TOOLS, call_with_meta, stdin=stdin, stdout=_io.BytesIO(),
+                      pass_meta=True)
+        self.assertEqual(seen, [{"threadId": "t-1"}, {}])
+
     def test_a_refusal_is_a_tool_error_the_model_can_read(self):
         _, replies = run(init(), {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                   "params": {"name": "refuse", "arguments": {}}})

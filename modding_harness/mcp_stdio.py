@@ -37,7 +37,7 @@ def _error(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
-def _handle(msg, server_info, tools, names, call, on_initialize, refused):
+def _handle(msg, server_info, tools, names, call, on_initialize, refused, pass_meta=False):
     """One request -> its reply, or None for a notification."""
     if not isinstance(msg, dict):
         return _error(None, -32600, "invalid request")
@@ -68,8 +68,10 @@ def _handle(msg, server_info, tools, names, call, on_initialize, refused):
             args = {}
         if not isinstance(name, str) or name not in names or not isinstance(args, dict):
             return _error(rid, -32602, "unknown tool or arguments that are not an object")
+        meta = params.get("_meta")
         try:
-            text, failed = str(call(name, args)), False
+            text = str(call(name, args, meta if isinstance(meta, dict) else {}) if pass_meta else call(name, args))
+            failed = False
         except refused as exc:                               # noqa: B030 -- a tuple of exception types
             text, failed = str(exc), True
         except Exception as exc:                             # noqa: BLE001 -- one bad call must not end the server
@@ -79,10 +81,11 @@ def _handle(msg, server_info, tools, names, call, on_initialize, refused):
     return _error(rid, -32601, "method not found: {}".format(str(method)[:100]))
 
 
-def run(server_info, tools, call, on_initialize=None, refused=(), stdin=None, stdout=None) -> int:
+def run(server_info, tools, call, on_initialize=None, refused=(), stdin=None, stdout=None, pass_meta=False) -> int:
     """Serve until stdin closes. `call(name, arguments)` returns the result text or raises; an exception of a type in
     `refused` is shown to the model as written, any other as "internal error". `on_initialize(params)` may return
-    instructions for the host to give the model."""
+    instructions for the host to give the model. With `pass_meta`, `call(name, arguments, meta)` also gets the
+    request's `_meta` object ({} when absent or not an object): Codex names the conversation there."""
     stdin = stdin if stdin is not None else sys.stdin.buffer
     stdout = stdout if stdout is not None else sys.stdout.buffer
     names = {t["name"] for t in tools}
@@ -104,12 +107,12 @@ def run(server_info, tools, call, on_initialize=None, refused=(), stdin=None, st
                 _send(stdout, _error(None, -32700, "parse error"))
                 continue
             if isinstance(msg, list):
-                replies = [r for r in (_handle(m, server_info, tools, names, call, on_initialize, refused)
+                replies = [r for r in (_handle(m, server_info, tools, names, call, on_initialize, refused, pass_meta)
                                        for m in msg) if r is not None] if msg else [_error(None, -32600, "empty batch")]
                 if replies:
                     _send(stdout, replies)
                 continue
-            reply = _handle(msg, server_info, tools, names, call, on_initialize, refused)
+            reply = _handle(msg, server_info, tools, names, call, on_initialize, refused, pass_meta)
             if reply is not None:
                 _send(stdout, reply)
     except _Closed:

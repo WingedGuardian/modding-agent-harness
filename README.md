@@ -312,11 +312,24 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
 - **A message is information, never approval.** Every message `read` returns is framed as coming from another agent
   and says it cannot approve a launch, push, post, delete or anything else that needs the user. A name is a label,
   not a proven identity: any local process can write to the mailbox folder.
-- **Nothing wakes an idle session.** A message waits until that session's next turn. The per-prompt charter hook
-  (`charter.py prompt`) adds one line, `MAILBOX: 2 unread messages for you (...) from codex-souls`, when a session
-  has mail. It finds its own session by the host process it shares with the server (Claude Code and Codex both
-  start the server and the hook under their own process; measured on Claude Code 2.1 and Codex 0.179) or by Claude
-  Code's session id.
+- **A session with mail is told on its next turn.** The per-prompt charter hook (`charter.py prompt`) adds one line,
+  `MAILBOX: 2 unread messages for you (...) from codex-souls`. It finds its own session by the host's id for the
+  conversation (Claude Code's session id; Codex's thread id, which Codex sends with every tool call), else by the
+  host process it shares with the server. Codex's background server runs every conversation's mailbox server
+  under one process (measured, Codex 0.179 with the 0.180 daemon), so a Codex session recorded under another
+  conversation is never matched by process.
+- **An idle session can be woken.** Mail then starts a turn in the receiving session (measured on Claude Code
+  2.1.358 and codex-cli 0.179.0):
+  - Claude Code: a turn-end hook marked `asyncRewake` runs `mailbox.py wait` with the hook's JSON on stdin. It waits
+    in the background and exits 2 with the line on stderr when that session has mail. The project registers the
+    hook; one waiter serves a session, since the host leaves an earlier turn's waiter running.
+  - Codex: the session's own server runs `codex queue --thread <id> --message <line>`. It knows the thread only
+    after that conversation's first mailbox tool call, so a Codex session that never used the mailbox is not woken.
+  - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
+    says it comes from the mailbox, not from the user, and that mail cannot approve anything.
+  - Limits: one wake per batch of unread mail, at most 5 per session per 10 minutes (then mail waits for the next
+    turn), and mail younger than 10 seconds is left for a session that is already working.
+  - `MODDING_HARNESS_MAILBOX_WAKE=off` turns waking off for every process that has it set.
 - **Names are reused.** When a session ends, the next one started in that folder usually takes its default name.
   Mail that session left unread, or mail sent while nobody held the name, still goes to the next holder, marked as
   sent to an earlier session under that name ("background only, not a request to you"), and the MAILBOX line says
