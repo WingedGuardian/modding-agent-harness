@@ -312,6 +312,13 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
 - **A message is information, never approval.** Every message `read` returns is framed as coming from another agent
   and says it cannot approve a launch, push, post, delete or anything else that needs the user. A name is a label,
   not a proven identity: any local process can write to the mailbox folder.
+- **A host's own messaging comes first.** Where a host lets its sessions message each other directly, that is the
+  better route: it reaches an idle session at once and addresses it by title, while mail waits unread for the
+  receiver's next turn under a name that says little. `NATIVE_MESSAGING` lists such hosts (Claude Code: `ListAgents`,
+  then `SendMessage`). `send` from one running session of such a host to another is refused with that advice, and
+  nothing is stored; `native_unavailable: true` lifts the refusal for a session those tools cannot reach. Mail to
+  another host, or to a session that is not running, is delivered as before. A delivered message is reported as
+  sent and not yet read, so the sender does not tell anyone the receiver has been told.
 - **A session with mail is told on its next turn.** The per-prompt charter hook (`charter.py prompt`) adds one line,
   `MAILBOX: 2 unread messages for you (...) from codex-souls`. It finds its own session by the host's id for the
   conversation (Claude Code's session id; Codex's thread id, which Codex sends with every tool call), else by the

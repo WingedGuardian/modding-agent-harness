@@ -1353,6 +1353,98 @@ class CodexConversations(StoreCase):
         self.assertIsNone(self.box.own_session([host], "unknown"))
 
 
+class NativeMessagingFirst(StoreCase):
+    """A host that can message its own sessions directly does that; the mailbox is for the sessions it cannot reach."""
+
+    def server(self, client):
+        server = mailbox.Server(self.box, "skyrim", "C:/game")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+            server.on_initialize({"clientInfo": {"name": client}})
+        self.addCleanup(server.close)
+        return server
+
+    def send(self, server, to, **extra):
+        return server.call("send", dict({"to": to, "text": "build done"}, **extra))
+
+    def test_claude_code_to_a_live_claude_code_session_is_refused_and_names_the_native_tools(self):
+        sender, other = self.server("claude-code"), self.server("claude-code")
+        with self.assertRaises(mailbox.Refused) as caught:
+            self.send(sender, other.session.name)
+        self.assertIn("ListAgents", str(caught.exception))
+        self.assertIn("SendMessage", str(caught.exception))
+        self.assertIn("Nothing was sent", str(caught.exception))
+        self.assertEqual(self.box.unread(other.session.name), 0)
+
+    def test_the_refusal_says_how_to_send_when_native_messaging_cannot_reach_the_session(self):
+        sender, other = self.server("claude-code"), self.server("claude-code")
+        with self.assertRaises(mailbox.Refused) as caught:
+            self.send(sender, other.session.name)
+        self.assertIn("native_unavailable", str(caught.exception))
+        self.send(sender, other.session.name, native_unavailable=True)
+        self.assertEqual(self.box.unread(other.session.name), 1)
+
+    def test_only_a_true_flag_lifts_the_refusal(self):
+        sender, other = self.server("claude-code"), self.server("claude-code")
+        for value in ("false", 0, None, "no"):
+            with self.assertRaises(mailbox.Refused):
+                self.send(sender, other.session.name, native_unavailable=value)
+        self.assertEqual(self.box.unread(other.session.name), 0)
+
+    def test_claude_code_to_codex_is_delivered(self):
+        sender, other = self.server("claude-code"), self.server("codex-mcp-client")
+        self.send(sender, other.session.name)
+        self.assertEqual(self.box.unread(other.session.name), 1)
+
+    def test_codex_to_claude_code_is_delivered(self):
+        sender, other = self.server("codex-mcp-client"), self.server("claude-code")
+        self.send(sender, other.session.name)
+        self.assertEqual(self.box.unread(other.session.name), 1)
+
+    def test_codex_to_codex_is_delivered_because_codex_has_no_messaging_of_its_own(self):
+        sender, other = self.server("codex-mcp-client"), self.server("codex-mcp-client")
+        self.send(sender, other.session.name)
+        self.assertEqual(self.box.unread(other.session.name), 1)
+
+    def test_claude_code_to_a_claude_code_session_that_is_not_running_is_delivered(self):
+        sender = self.server("claude-code")
+        self.join("claude-ended", host="claude").close()
+        self.assertIn("not running now", self.send(sender, "claude-ended"))
+        self.assertEqual(self.box.unread("claude-ended"), 1)
+
+    def test_a_delivered_message_is_reported_as_unread_not_as_told(self):
+        sender, other = self.server("claude-code"), self.server("codex-mcp-client")
+        result = self.send(sender, other.session.name)
+        self.assertIn("not read yet", result)
+        self.assertIn("until it answers", result)
+
+    def test_the_send_tool_and_the_server_instructions_name_the_native_tools(self):
+        send = next(tool for tool in mailbox.TOOLS if tool["name"] == "send")
+        for text in (send["description"], mailbox.INSTRUCTIONS):
+            self.assertIn("ListAgents", text)
+            self.assertIn("SendMessage", text)
+        self.assertEqual(send["inputSchema"]["properties"]["native_unavailable"], {"type": "boolean"})
+        self.assertEqual(send["inputSchema"]["required"], ["to", "text"])
+
+    def test_the_session_list_marks_live_claude_code_sessions_for_a_claude_code_reader(self):
+        reader, other, codex = (self.server("claude-code"), self.server("claude-code"),
+                                self.server("codex-mcp-client"))
+        rows = {line.split(" ")[0]: line for line in reader.call("sessions", {}).splitlines()}
+        self.assertIn("SendMessage", rows[other.session.name])
+        self.assertNotIn("SendMessage", rows[codex.session.name])
+        self.assertNotIn("SendMessage", rows[reader.session.name])
+
+    def test_the_session_list_does_not_mark_claude_code_sessions_for_a_codex_reader(self):
+        reader, other = self.server("codex-mcp-client"), self.server("claude-code")
+        self.assertNotIn("SendMessage", reader.call("sessions", {}))
+        self.assertIn(other.session.name, reader.call("sessions", {}))
+
+    def test_the_session_list_asks_a_session_with_no_about_line_to_set_one(self):
+        reader = self.server("claude-code")
+        self.assertIn("no `about` line", reader.call("sessions", {}))
+        reader.call("join", {"about": "toolkit 4.7 mailbox work"})
+        self.assertNotIn("no `about` line", reader.call("sessions", {}))
+
+
 class _Done:
     def __init__(self, returncode):
         self.returncode = returncode
