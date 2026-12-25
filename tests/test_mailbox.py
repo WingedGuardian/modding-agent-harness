@@ -1356,9 +1356,15 @@ class CodexConversations(StoreCase):
 class NativeMessagingFirst(StoreCase):
     """A host that can message its own sessions directly does that; the mailbox is for the sessions it cannot reach."""
 
+    def setUp(self):
+        super().setUp()
+        threads = mock.patch.object(mailbox._Waker, "start")                # no real waker thread in these tests
+        threads.start()
+        self.addCleanup(threads.stop)
+
     def server(self, client):
         server = mailbox.Server(self.box, "skyrim", "C:/game")
-        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):   # this machine's own id stays out
             server.on_initialize({"clientInfo": {"name": client}})
         self.addCleanup(server.close)
         return server
@@ -1385,10 +1391,39 @@ class NativeMessagingFirst(StoreCase):
 
     def test_only_a_true_flag_lifts_the_refusal(self):
         sender, other = self.server("claude-code"), self.server("claude-code")
-        for value in ("false", 0, None, "no"):
+        for value in ("false", 0, 1, None, "no", "true"):
             with self.assertRaises(mailbox.Refused):
                 self.send(sender, other.session.name, native_unavailable=value)
         self.assertEqual(self.box.unread(other.session.name), 0)
+
+    def test_the_refusal_describes_the_session_so_it_can_be_found_by_title(self):
+        """ListAgents lists sessions by title and the mailbox by name: the two share no identifier."""
+        sender, other = self.server("claude-code"), self.server("claude-code")
+        other.call("join", {"about": "gateway rc1 prompt review"})
+        with self.assertRaises(mailbox.Refused) as caught:
+            self.send(sender, other.session.name)
+        text = str(caught.exception)
+        self.assertIn("gateway rc1 prompt review", text)
+        self.assertIn("C:/game", text)
+        self.assertIn(self.box.record(other.session.name)["joined"], text)
+        self.assertIn("no listed session clearly matches", text)
+
+    def test_a_name_the_mailbox_refuses_is_refused_as_before_without_reading_its_files(self):
+        sender = self.server("claude-code")
+        with mock.patch.object(self.box, "record", side_effect=AssertionError("no file of that name is opened")):
+            for bad in ("con", "com1", "../x", "Has Space", "", None, 7):
+                with self.assertRaises(mailbox.Refused, msg=repr(bad)) as caught:
+                    self.send(sender, bad)
+                self.assertIn("a session name is 1-48 characters", str(caught.exception))
+
+    def test_a_name_that_ends_in_a_line_break_is_refused(self):
+        with self.assertRaises(mailbox.Refused):
+            mailbox.check_name("claude-skyrim\n")
+
+    def test_a_message_to_itself_is_not_called_a_same_host_session(self):
+        sender = self.server("claude-code")
+        self.send(sender, sender.session.name)
+        self.assertEqual(self.box.unread(sender.session.name), 1)
 
     def test_claude_code_to_codex_is_delivered(self):
         sender, other = self.server("claude-code"), self.server("codex-mcp-client")
@@ -1433,10 +1468,35 @@ class NativeMessagingFirst(StoreCase):
         self.assertNotIn("SendMessage", rows[codex.session.name])
         self.assertNotIn("SendMessage", rows[reader.session.name])
 
-    def test_the_session_list_does_not_mark_claude_code_sessions_for_a_codex_reader(self):
-        reader, other = self.server("codex-mcp-client"), self.server("claude-code")
-        self.assertNotIn("SendMessage", reader.call("sessions", {}))
-        self.assertIn(other.session.name, reader.call("sessions", {}))
+    def test_the_session_list_marks_nothing_for_a_host_without_messaging_of_its_own(self):
+        reader, same, other = (self.server("codex-mcp-client"), self.server("codex-mcp-client"),
+                               self.server("claude-code"))
+        listing = reader.call("sessions", {})
+        self.assertNotIn("same host as you", listing)
+        self.assertIn(same.session.name, listing)
+        self.assertIn(other.session.name, listing)
+
+    def test_the_session_list_does_not_mark_a_claude_code_session_that_is_not_running(self):
+        reader = self.server("claude-code")
+        self.join("claude-ended", host="claude").close()
+        rows = {line.split(" ")[0]: line for line in reader.call("sessions", {}).splitlines()}
+        self.assertNotIn("same host as you", rows["claude-ended"])
+
+    def test_the_session_list_marker_names_both_tools_and_the_way_out(self):
+        reader, other = self.server("claude-code"), self.server("claude-code")
+        rows = {line.split(" ")[0]: line for line in reader.call("sessions", {}).splitlines()}
+        for part in ("same host as you", "ListAgents", "SendMessage", "native_unavailable"):
+            self.assertIn(part, rows[other.session.name])
+
+    def test_no_text_promises_that_mail_always_waits_or_that_every_session_has_the_tools(self):
+        """An idle Claude Code session is woken where the wake hook runs, and not every Claude Code client has
+        ListAgents and SendMessage (a scripted run, an older version)."""
+        sender, other = self.server("claude-code"), self.server("claude-code")
+        with self.assertRaises(mailbox.Refused) as caught:
+            self.send(sender, other.session.name)
+        self.assertIn("may wait unread", str(caught.exception))
+        self.assertNotIn("would wait", str(caught.exception))
+        self.assertIn("where your session has them", mailbox.INSTRUCTIONS)
 
     def test_the_session_list_asks_a_session_with_no_about_line_to_set_one(self):
         reader = self.server("claude-code")

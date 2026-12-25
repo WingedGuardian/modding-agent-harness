@@ -313,8 +313,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   and says it cannot approve a launch, push, post, delete or anything else that needs the user. A name is a label,
   not a proven identity: any local process can write to the mailbox folder.
 - **A host's own messaging comes first.** Where a host lets its sessions message each other directly, that is the
-  better route: it reaches an idle session at once and addresses it by title, while mail waits unread for the
-  receiver's next turn under a name that says little. `NATIVE_MESSAGING` lists such hosts (Claude Code: `ListAgents`,
+  better route: it reaches an idle session at once and addresses it by title, while mail reaches an idle session
+  only where it can be woken (below), under a name that says little. The refusal says what the mailbox knows about
+  the session (its `about` line, folder and join time), so it can be found by title. `NATIVE_MESSAGING` lists such hosts (Claude Code: `ListAgents`,
   then `SendMessage`). `send` from one running session of such a host to another is refused with that advice, and
   nothing is stored; `native_unavailable: true` lifts the refusal for a session those tools cannot reach. Mail to
   another host, or to a session that is not running, is delivered as before. A delivered message is reported as
