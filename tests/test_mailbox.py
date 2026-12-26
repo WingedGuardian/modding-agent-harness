@@ -1151,7 +1151,7 @@ class WaitingForMail(StoreCase):
                 if before_turn:
                     self.alice.send("claude-skyrim", "announced by the prompt")
                 self.box.mark_active("sid-00001")
-                when = real() + 0.5
+                when = real() + (3 if before_turn else 0.5)
                 os.utime(self.base / "active" / "sid-00001", (when, when))
                 if not before_turn:
                     time.sleep(0.6)
@@ -1173,6 +1173,10 @@ class WaitingForMail(StoreCase):
         """Claude Code shows it within the running turn, and nothing else would tell the model there."""
         self.assertEqual(self.with_a_turn(before_turn=False), mailbox.WAKE_EXIT)
 
+    def test_mail_sent_as_the_prompt_was_looking_is_not_taken_for_announced(self):
+        with mock.patch.object(mailbox, "ANNOUNCE_SLACK_S", 4):                       # the mark is 3 s after the mail
+            self.assertEqual(self.with_a_turn(before_turn=True), mailbox.WAKE_EXIT)
+
     def test_a_turn_that_was_interrupted_does_not_silence_its_session_for_good(self):
         """No turn end, so no new waiter: the old one takes over again after a while."""
         self.assertEqual(self.with_a_turn(before_turn=True, ahead=mailbox.CLAUDE_TURN_MAX_S - 60), 0)
@@ -1180,7 +1184,7 @@ class WaitingForMail(StoreCase):
         self.assertEqual(self.with_a_turn(before_turn=True, ahead=mailbox.CLAUDE_TURN_MAX_S + 60), mailbox.WAKE_EXIT)
 
     def test_a_waiter_about_to_end_holds_nothing_back(self):
-        self.assertEqual(self.with_a_turn(before_turn=True, max_seconds=30, poll=31), mailbox.WAKE_EXIT)
+        self.assertEqual(self.with_a_turn(before_turn=True, max_seconds=5), mailbox.WAKE_EXIT)
 
     def test_a_mark_from_a_clock_that_was_set_back_is_no_mark(self):
         self.box.mark_active("sid-00001")
@@ -1191,7 +1195,7 @@ class WaitingForMail(StoreCase):
         self.me.set_session_id("sid-00001")
         self.alice.send("claude-skyrim", "announced, not read")
         path = next((self.base / "inbox" / "claude-skyrim").glob("*.json"))
-        path.rename(path.with_name("{:020d}{}".format(time.time_ns() - 2 * 10**9, path.name[20:])))
+        path.rename(path.with_name("{:020d}{}".format(time.time_ns() - 60 * 10**9, path.name[20:])))
         self.box.mark_active("sid-00001")                                            # the turn that just ended
         os.utime(self.base / "active" / "sid-00001", (time.time() - 1, time.time() - 1))
         raw = json.dumps({"session_id": "sid-00001"}).encode()
@@ -2615,6 +2619,49 @@ class CodexWake(StoreCase):
             self.sent(next((self.base / "inbox" / self.name).glob("*.json")), 600)
             self.now += mailbox.CODEX_WAKE_ACTIVE_S + 300
             self.assertTrue(self.wake())
+
+    def test_mail_that_lay_for_days_does_not_wake_a_conversation_nobody_uses(self):
+        """Waking was off, or a cap was reached: the mail shows at the conversation's next turn."""
+        self.tool_call()
+        self.alice.send(self.name, "came an hour after its last call")
+        self.sent(next((self.base / "inbox" / self.name).glob("*.json")), 3 * 86400 - 3600)
+        self.now += 3 * 86400
+        self.assertFalse(self.wake())
+
+    def test_mail_that_wakes_nobody_is_not_opened_again_at_every_look(self):
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            self.tool_call()
+            self.alice.send(self.name, "for an earlier holder")
+            path = self.sent(next((self.base / "inbox" / self.name).glob("*.json")), mailbox.CODEX_HOLD_MAX_S + 1)
+            msg = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps(dict(msg, **{"for": "0" * 32})), encoding="utf-8")
+            self.assertFalse(self.wake())
+            opened, read = [], mailbox._read_bytes
+            with mock.patch.object(mailbox, "_read_bytes", lambda which: (opened.append(which), read(which))[1]):
+                self.assertFalse(self.wake())
+            self.assertNotIn(path, opened)
+
+    def test_held_mail_is_not_opened_while_the_conversation_works(self):
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            self.tool_call()
+            self.alice.send(self.name, "hello")
+            with mock.patch.object(self.box, "due_since", side_effect=AssertionError("opened")):
+                self.assertFalse(self.wake())
+
+    def test_a_session_log_that_vanishes_or_belongs_to_another_thread_counts_as_no_work(self):
+        log = self.base.parent / "rollout.jsonl"
+        log.write_bytes(b"x" * 50)
+        with mock.patch.object(mailbox, "codex_log", return_value=log):
+            self.server._watch_log("thread-1", 1.0)
+            log.write_bytes(b"x")
+            self.server._watch_log("thread-2", 2.0)                                  # a first look is no growth
+            self.assertIsNone(self.server._worked)
+            log.unlink()
+            self.server._watch_log("thread-2", 3.0)
+            self.assertIsNone(self.server._worked)
+            log.write_bytes(b"xx")
+            self.server._watch_log("thread-2", 4.0 + mailbox.CODEX_QUIET_S)          # found again: a new baseline
+            self.assertIsNone(self.server._worked)
 
     def test_mail_for_a_named_conversation_is_queued_to_it_once(self):
         self.tool_call()

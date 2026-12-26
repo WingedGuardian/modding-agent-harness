@@ -341,7 +341,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
     hosts it (nothing is searched for on PATH; not on macOS, where the hosting program cannot be asked for). It
     knows the thread only after that conversation's first mailbox tool call, so a Codex session that never used
-    the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox tool call, and
+    the mailbox is not woken. A conversation is woken only within eight hours of its last mailbox tool call (15 minutes more when a wake was held back), and
     the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
     Codex's background server has no window to show its turns. So a Codex session is not woken once eight hours
     have passed since its last mailbox tool call outside a woken turn, however recently you typed in it, until
@@ -374,7 +374,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     be woken for nothing.
     Codex shows a wake only after the running turn, so a conversation that is working is left alone: until 60
     seconds after its last tool call or the last growth of its session log (Codex's own file, of which only the size
-    is looked at). Mail that has waited 15 minutes wakes it all the same.
+    is looked at; it is not found when Codex runs with a `CODEX_HOME` the server does not see). Mail that has waited 15 minutes wakes it all the same.
     Claude Code shows a wake within the running turn, so mail that arrives during a turn still reaches it there.
     Only mail that the turn's own prompt already announced is held back, until the turn ends or for 30 minutes.
     A wake can still come up empty, for example when a Codex turn writes nothing for over a minute; the line says to

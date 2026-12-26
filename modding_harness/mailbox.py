@@ -85,6 +85,7 @@ WAKE_POLL_S = 2.0
 CODEX_QUIET_S = 60                 # a Codex conversation is working until this long after its last sign of work ...
 CODEX_HOLD_MAX_S = 900             # ... but work that never reads the mail does not hold a wake back for longer
 CLAUDE_TURN_MAX_S = 1800           # a Claude Code turn replaces the waiter when it ends; an interrupted one does not
+ANNOUNCE_SLACK_S = 2               # mail sent this shortly before a prompt may not have been there when it looked
 CLOCK_SLACK_S = 5                  # a mark further in the future than this is no mark: the clock was set back
 WAIT_MAX_S = 6 * 3600              # one waiter's life, counted from its own turn end; the hook timeout must be longer
 WAKE_EXIT = 10                     # `wait` exits with this to say "wake". Never 2: Python itself exits 2 when it
@@ -784,9 +785,20 @@ class Mailbox:
             return None
 
     def due_since(self, name, now, environ, token):
-        """[when it was sent] of the mail this session should be woken for now, oldest first."""
-        return sorted(_sent_at(self.base / "inbox" / name / (stem + ".json"))
-                      for stem in self.wake_due(name, now=now, environ=environ, token=token))
+        """[when it was sent] of the mail this session should be woken for now, oldest first. Mail that will never
+        wake anyone is remembered here too, so that a wake held back does not open it again at every look."""
+        due, never = self._wake_scan(name, now, environ, token)
+        if never and not due:
+            try:
+                with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=0):
+                    self.record_wake(name, never, now, count=False)
+            except (TimeoutError, OSError):
+                pass
+        return sorted(_sent_at(self.base / "inbox" / name / (stem + ".json")) for stem in due)
+
+    def oldest_sent(self, name, now) -> float:
+        """When the oldest unread mail was sent, from file names alone; NOW when there is none."""
+        return min([_sent_at(path) for path in (self.base / "inbox" / name).glob("*.json")] + [now])
 
     # -- the per-prompt notice
     def notice(self, ancestors, session_id=None) -> str:
@@ -1145,9 +1157,9 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
                     # anything on this waiter's last look: nobody may come after it.
                     now, turn_at = time.time(), box.active_at(sid)
                     if turn_at is not None and started < turn_at and now - turn_at < CLAUDE_TURN_MAX_S \
-                            and clock() + poll < deadline:
+                            and clock() + 3 * poll < deadline:
                         due = box.due_since(name, now, environ, token)
-                        mail = bool(due) and due[-1] > turn_at
+                        mail = bool(due) and due[-1] > turn_at - ANNOUNCE_SLACK_S
                 if mail:
                     line = box.claim_wake(name, environ=environ, token=token)
                     if line:
@@ -1485,14 +1497,19 @@ class Server:
             if not self._answered and at - self._woke_at < CODEX_RETRY_S:
                 return False                                # one wake at a time: the woken turn reads all the mail
         stamp = time.time() if now is None else now
-        due = self.box.due_since(seen[1], stamp, None, seen[2])
-        if not due or idle - max(0.0, stamp - due[0]) > CODEX_WAKE_ACTIVE_S:
-            return False                                    # nobody was using it when the mail came
         marked = self.box.active_at(thread, now=stamp)
         quiet = min(CODEX_QUIET_S if worked is None else at - worked,
                     CODEX_QUIET_S if marked is None else max(0.0, stamp - marked))
-        if quiet < CODEX_QUIET_S and stamp - due[0] < CODEX_HOLD_MAX_S:
-            return False                                    # in a turn: it reads the mail there, or is woken after it
+        working = quiet < CODEX_QUIET_S         # in a turn: it reads the mail there, or is woken after it
+        if working and stamp - self.box.oldest_sent(seen[1], stamp) < CODEX_HOLD_MAX_S:
+            return False                                    # before any mail file is opened
+        due = self.box.due_since(seen[1], stamp, None, seen[2])
+        if not due or (working and stamp - due[0] < CODEX_HOLD_MAX_S):
+            return False
+        # Out of use for too long. Only the time a hold can have cost is allowed for: mail that lay here for days
+        # must not wake a conversation nobody has open.
+        if idle - min(max(0.0, stamp - due[0]), CODEX_HOLD_MAX_S) > CODEX_WAKE_ACTIVE_S:
+            return False
         if program is False:
             if self._program is None:
                 self._program = codex_program(session._meta.get("host_process"))
