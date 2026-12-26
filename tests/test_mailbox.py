@@ -1430,6 +1430,114 @@ class WakeSwitchCommand(StoreCase):
         self.assertNotIn("`mailbox.py wake on`", text)
 
 
+class NamesAreIdentities(StoreCase):
+    """Senders remember names. A name that moved to another session delivers mail to a stranger, and a session that
+    came back under a new name never sees what was sent to its old one (measured 2026-12-26: both happened within
+    an afternoon of restarts)."""
+
+    THREAD = "01a2abe1-b640-7d20-8f91-9e138cd348fb"
+
+    def setUp(self):
+        super().setUp()
+        threads = mock.patch.object(mailbox._Waker, "start")                # no real waker thread in these tests
+        threads.start()
+        self.addCleanup(threads.stop)
+
+    def server(self, client="claude-code", sid=""):
+        server = mailbox.Server(self.box, "skyrim", "C:/game")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": sid}):
+            server.on_initialize({"clientInfo": {"name": client}})
+        self.addCleanup(server.close)
+        return server
+
+    def test_a_stopped_sessions_name_is_not_given_to_another_session(self):
+        first = self.server(sid="conversation-a")
+        self.assertEqual(first.session.name, "claude-skyrim")
+        first.close()
+        self.assertEqual(self.server(sid="conversation-b").session.name, "claude-skyrim-2")
+        self.assertEqual(self.server(sid="").session.name, "claude-skyrim-3")       # nor to one with no id
+
+    def test_a_resumed_conversation_takes_its_own_name_back_with_its_about_line_and_its_mail(self):
+        first, other = self.server(sid="conversation-a"), self.server(sid="conversation-b")
+        first.session.rename(first.session.name, about="gateway install")
+        first.close()
+        other.close()
+        self.join("codex-x", host="codex").send("claude-skyrim", "build done")
+        back = self.server(sid="conversation-a")
+        self.assertEqual(back.session.name, "claude-skyrim")
+        self.assertEqual(self.box.record("claude-skyrim")["about"], "gateway install")
+        self.assertIn("build done", back.call("read", {}))
+
+    def test_a_conversation_that_was_renamed_comes_back_under_the_name_it_chose(self):
+        first = self.server(sid="conversation-a")
+        first.call("join", {"name": "claude-toolkit", "about": "toolkit work"})
+        first.close()
+        self.assertEqual(self.server(sid="conversation-a").session.name, "claude-toolkit")
+
+    def test_a_conversation_whose_old_name_is_running_elsewhere_gets_a_new_name(self):
+        """Two windows on one conversation id: the second must not fail to start."""
+        first = self.server(sid="conversation-a")
+        self.assertEqual(self.server(sid="conversation-a").session.name, "claude-skyrim-2")
+        self.assertEqual(first.session.name, "claude-skyrim")
+
+    def test_another_hosts_conversation_with_the_same_id_does_not_give_its_name_away(self):
+        self.join("codex-skyrim", host="codex", session_id="conversation-a").close()
+        self.assertEqual(self.server(sid="conversation-a").session.name, "claude-skyrim")
+
+    def test_a_codex_conversation_takes_its_old_name_back_once_its_thread_is_known(self):
+        """Codex names the conversation only in a tool call, after the server has joined under a fresh name."""
+        first = self.server("codex-mcp-client")
+        first.call("sessions", {}, {"threadId": self.THREAD})
+        first.session.rename(first.session.name, about="benchmark run")
+        self.assertEqual(first.session.name, "codex-skyrim")
+        first.close()
+        self.join("claude-x").send("codex-skyrim", "hold cleared")
+        back = self.server("codex-mcp-client")
+        self.assertEqual(back.session.name, "codex-skyrim-2")                       # not known yet
+        listing = back.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(back.session.name, "codex-skyrim")
+        self.assertIn("You are codex-skyrim.", listing)
+        self.assertEqual(self.box.record("codex-skyrim")["about"], "benchmark run")
+        self.assertIn("hold cleared", back.call("read", {}, {"threadId": self.THREAD}))
+        self.assertIsNone(self.box.record("codex-skyrim-2"))                        # the stand-in name leaves no trace
+
+    def test_a_stand_in_name_that_already_received_mail_keeps_it_for_the_conversation(self):
+        first = self.server("codex-mcp-client")
+        first.call("sessions", {}, {"threadId": self.THREAD})
+        first.close()
+        back = self.server("codex-mcp-client")
+        self.join("claude-x").send(back.session.name, "sent to the stand-in name")
+        back.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(back.session.name, "codex-skyrim")
+        self.assertIn("sent to the stand-in name", back.call("read", {}, {"threadId": self.THREAD}))
+
+    def test_sending_to_a_session_that_is_not_running_says_so_and_lists_who_is(self):
+        gone = self.join("codex-skyrim", host="codex", about="benchmark run")
+        gone.close()
+        self.join("codex-skyrim-2", host="codex", about="gateway review")
+        sender = self.server(sid="conversation-a")
+        answer = sender.call("send", {"to": "codex-skyrim", "text": "hold cleared"})
+        self.assertIn("codex-skyrim is not running now", answer)
+        self.assertIn('codex-skyrim-2 ("gateway review")', answer)
+        self.assertNotIn('codex-skyrim ("benchmark run")', answer)                  # the stopped one is not "running"
+        self.assertEqual(self.box.unread("codex-skyrim"), 1)                        # kept for when it comes back
+        self.assertNotIn("is not running now", sender.call("send", {"to": "codex-skyrim-2", "text": "hello"}))
+
+    def test_sending_to_a_name_its_session_left_says_where_that_session_went(self):
+        renamed = self.server(sid="conversation-a")
+        renamed.call("join", {"name": "claude-toolkit"})
+        sender = self.join("codex-x", host="codex")
+        answer = sender.send("claude-skyrim", "build done")
+        self.assertIn("renamed itself to claude-toolkit", answer)
+        self.assertEqual(self.box.record("claude-skyrim")["renamed_to"], "claude-toolkit")
+
+    def test_a_name_frees_up_again_once_its_record_is_gone(self):
+        first = self.server(sid="conversation-a")
+        first.close()
+        (self.base / "sessions" / "claude-skyrim.json").unlink()
+        self.assertEqual(self.server(sid="conversation-b").session.name, "claude-skyrim")
+
+
 class NativeMessagingFirst(StoreCase):
     """A host that can message its own sessions directly does that; the mailbox is for the sessions it cannot reach."""
 

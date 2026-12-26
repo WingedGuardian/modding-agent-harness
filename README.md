@@ -382,14 +382,19 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as
     passing Python's own exit code through), have it start Python directly (the waiter finds its session through
     its own parent processes), and test that it maps only exit 10 to the wake signal.
-- **Names are reused.** When a session ends, the next one started in that folder usually takes its default name.
-  Mail that session left unread, or mail sent while nobody held the name, still goes to the next holder, marked as
-  sent to an earlier session under that name ("background only, not a request to you"), and the MAILBOX line says
-  how many. A sender to a session that is not running is told so. Give a long-lived session its own name with `join`.
-  A new server for the same Claude Code conversation (resume, `/mcp` reconnect) keeps the old membership when it
-  gets its old name back (if another session holds the name by then, that mail reads as earlier), and so does
-  `/clear` (same server), so mail sent before `/clear` reads as the cleared conversation's own. A message written by an
-  older mailbox copy carries no membership and is shown unmarked.
+- **A name stays with its conversation.** Senders remember names, so a name is not handed to another session
+  while its record is kept (30 days after the session last joined, or as long as it has unread mail): a new session
+  gets the next number instead. A conversation that comes back takes its own name again, with its `about` line and
+  its mail: a Claude Code conversation at once (resume, `/mcp` reconnect; matched by the host's conversation id), a
+  Codex conversation at its first tool call, which is when its server learns the thread (until then it runs under a
+  stand-in name, whose mail it takes along and whose record it removes). A session that renames itself with `join`
+  comes back under the new name, and the old name's record says where it went. A sender to a name that is not
+  running is told so, with the sessions of that host that are running in the same folder and their `about` lines.
+  Mail sent to a name while its conversation was away is its own when it returns; a different session that takes
+  the name with `join` reads that mail marked as sent to an earlier session under that name ("background only, not
+  a request to you"), and the MAILBOX line says how many. `/clear` keeps the membership (same server), so mail sent
+  before `/clear` reads as the cleared conversation's own. A message written by an older mailbox copy carries no
+  membership and is shown unmarked.
 - **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`
   (`$XDG_DATA_HOME` or `~/.local/share` elsewhere; `MODDING_HARNESS_MAILBOX_DIR` overrides it). One file per
   message, published atomically. Messages are at most 8 KB, and an inbox holds at most 200 unread. Read messages are
