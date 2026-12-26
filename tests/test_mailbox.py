@@ -3193,6 +3193,10 @@ class CodexResumedFromTheCommandLine(StoreCase):
             with self.subTest(args):
                 self.assertIsNone(self.known(self.server(args)))
 
+    def test_an_option_value_does_not_make_a_resumed_window_look_like_a_background_command(self):
+        server = self.server(["codex.exe", "resume", self.THREAD, "--profile", "review"])
+        self.assertEqual(self.known(server), self.THREAD)
+
     def test_a_server_started_later_in_the_window_does_not_trust_its_command_line(self):
         """After /new or /resume inside the window the command line still names the first conversation."""
         self.assertIsNone(self.known(self.server(["codex.exe", "resume", self.THREAD], age=3600)))
@@ -3323,6 +3327,14 @@ class WhatASenderIsTold(StoreCase):
         with mock.patch.dict(os.environ, {mailbox.WAKE_ENV: "off"}):
             self.assertIn("should be woken", self.told("codex-skyrim")[0])
 
+    def test_a_conversation_open_under_its_other_name_is_to_be_written_to_there(self):
+        first = self.join("codex-skyrim", host="codex", session_id="thread-0001")
+        self.join("codex-skyrim-2", host="codex", session_id="thread-0001")          # its second window
+        first.close()
+        answer = self.alice.send("codex-skyrim", "hello")
+        self.assertIn("Send to codex-skyrim-2", answer)
+        self.assertNotIn("open it", answer)
+
     def test_waking_switched_off_is_named_as_the_reason(self):
         self.join("codex-skyrim", host="codex", session_id="thread-0001")
         mailbox.set_wake(False, self.base)
@@ -3435,7 +3447,8 @@ class Processes(unittest.TestCase):
     def test_a_process_that_cannot_be_asked_has_no_command_line_or_age(self):
         self.assertIsNone(mailbox.process_args(2 ** 30))
         self.assertIsNone(mailbox.process_args(None))
-        for identity in (None, {}, {"pid": 1, "start": "unknown"}, {"pid": 1, "start": "ft:x"}):
+        for identity in (None, {}, {"pid": 1, "start": "unknown"}, {"pid": 1, "start": "ft:x"},
+                         "text", ["list"], {"start": "ft:" + "9" * 400}):
             self.assertIsNone(mailbox.process_age(identity))
 
     def test_this_process_has_an_identity_and_ancestors(self):

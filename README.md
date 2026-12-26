@@ -333,7 +333,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   unread count, so that the sender can ask the user to open it. `sessions` marks each running session that cannot be
   woken, or only on a condition, and says how many of the asker's own messages are still unread. Both say what the
   mailbox can see: a Codex that refuses a wake, a turn-end hook taken out since it last ran, or waking switched off
-  in the receiver's own environment is not noticed.
+  in the receiver's own environment is not noticed. Nor is a Claude Code session that lost its waiter to `wake off`
+  and has not ended a turn since `wake on`, or, on macOS, one resumed within six hours of its last turn.
 - **An idle session can be woken.** Mail then starts a turn in the receiving session (measured on Claude Code
   2.1.358 and codex-cli 0.179.0):
   - Claude Code: a turn-end (`Stop`) hook marked `asyncRewake`, with a `timeout` longer than six hours, runs
@@ -351,8 +352,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     server of that window and only within three minutes of its opening: after that the user may have changed
     conversation in it), else from that conversation's first mailbox tool call. A Codex started any other way
     (`codex`, `codex resume --last`, the resume picker, a session name) is therefore not woken until it has used the
-    mailbox. A window that just opened is left alone for 30 seconds, since Codex only stores a message for a
-    conversation that is not loaded yet. A Codex window can be woken for as long as it is open, within the limits
+    mailbox. A window that just opened is left alone for 30 seconds, as a precaution: Codex only
+    stores a message for a conversation until it is loaded. A Codex window can be woken for as long as it is open, within the limits
     below: two open windows can go on answering each other with nobody there, up to 20 wakes a day each. A conversation in Codex's background server is woken only
     within eight hours of its last mailbox tool call (15 minutes more when a wake was held back), and
     the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
@@ -410,9 +411,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - **Coming back.** A Claude Code conversation takes a name of its own again at start (resume, `/mcp` reconnect),
     matched by the host's conversation id, with that name's `about` line and mail. It returns to a name it chose
     with `join` if it has one, else to the name it held first; it waits up to two seconds for that name when its
-    old server still holds it, and takes its next free name after that. A Codex conversation does the same at start
-    when its window's command line names it, else at its first mailbox tool call, which is when its server learns the
-    thread: until then it runs under a stand-in name,
+    old server still holds it, and takes its next free name after that. A Codex conversation returns to its name at
+    start when its window's command line names it and no other server holds one of its names after two seconds, else
+    at its first mailbox tool call, which is when its server learns the thread: until then it runs under a stand-in name,
     it keeps trying over its next calls while its name is held, and the call in which its name changes says so.
   - **Several names.** A stand-in, and any later name the conversation ran under (a second window), hands its
     unread mail to the name the conversation holds now; its record then says where the conversation went. A second

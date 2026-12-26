@@ -97,8 +97,8 @@ CODEX_WAKE_ACTIVE_S = 8 * 3600     # a Codex conversation is woken only this lon
 #                                    A Codex window of its own has no such limit: it is open while it runs
 CODEX_OPENED_S = 180               # the first mailbox server of a Codex window that starts this soon after it opened
 #                                    serves the conversation the window was opened with; a later one may not
-CODEX_SETTLE_S = 30                # no wake this soon after the server started: Codex only stores a message for a
-#                                    conversation it has not loaded yet (measured), and the wake would be used up
+CODEX_SETTLE_S = 30                # no wake this soon after the server started, a precaution: Codex only stores a
+#                                    message until the conversation is loaded (one sent 2 s after opening did run)
 # Codex commands that show no window, so nobody sees a turn a wake starts there.
 CODEX_NOT_WINDOWS = {"app-server", "mcp-server", "exec-server", "exec", "e", "review", "remote-control"}
 CODEX_RETRY_S = 300                # after a `codex queue` that failed, the next try; also how long one wake is
@@ -341,13 +341,14 @@ def process_args(pid: int):
 
 def process_age(identity):
     """Seconds since the process of this IDENTITY (process_identity) started, or None where that cannot be told."""
-    kind, _, value = str((identity or {}).get("start") or "").partition(":")
+    start = identity.get("start") if isinstance(identity, dict) else None     # it can come from a record's file
+    kind, _, value = str(start or "").partition(":")
     try:
         if kind == "ft":                                           # 100 ns steps since 1601
             return time.time() - (int(value) / 1e7 - 11644473600)
         if kind == "ticks":                                        # clock ticks since the computer started
             return float(Path("/proc/uptime").read_text().split()[0]) - int(value) / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError, AttributeError):
+    except (OSError, ValueError, IndexError, AttributeError, OverflowError):
         pass
     return None
 
@@ -770,6 +771,9 @@ class Mailbox:
         while by_name.get(now_as, {}).get("renamed_to") and now_as not in seen:     # where its conversation went
             seen.add(now_as)
             now_as = by_name[now_as]["renamed_to"]
+        if now_as == to:                                    # not renamed, but it may be open in a second window
+            names = self.conversation(str(to_rec.get("host")), to_rec.get("session_id"))
+            now_as = next((name for name, open_now in names if open_now), to)
         moved = ("Its conversation now runs as {0}. Send to {0}. ".format(now_as)
                  if now_as != to and by_name.get(now_as, {}).get("live") else "")
         # A session its host gives no conversation id comes back under another name: opening it would not help.
@@ -1353,7 +1357,7 @@ def codex_window(args) -> bool:
     """True when this is the command line of a Codex program of its own (a window), not of Codex's background server,
     which keeps conversations loaded that no window shows. Anything else counts as the background server."""
     return bool(args) and re.split(r"[\\/]", args[0])[-1].lower() in ("codex", "codex.exe") \
-        and not CODEX_NOT_WINDOWS.intersection(args[1:])
+        and (args[1:2] == ["resume"] or not CODEX_NOT_WINDOWS.intersection(args[1:]))
 
 
 def codex_resumed(args):
@@ -1619,13 +1623,14 @@ class Server:
         # A resume or reconnect starts this server while the old one may still hold the conversation's name (Windows
         # lets go of a dead process's lock late): wait a moment for its FIRST name, not straight on to another.
         deadline = time.monotonic() + RESUME_WAIT_S
-        while sid and time.monotonic() < deadline:
+        while sid:
             names = self.box.conversation(host, sid)
-            if not any(live for _, live in (names if host == "codex" else names[:1])):
+            held = any(live for _, live in (names if host == "codex" else names[:1]))
+            if not held or time.monotonic() >= deadline:
+                if held and host == "codex":
+                    sid = None                     # another server has it: the first tool call says what this one is
                 break
             time.sleep(0.2)
-        if host == "codex" and any(live for _, live in self.box.conversation(host, sid)):
-            sid = None                             # another server has it: the first tool call says what this one is
         for _ in range(10):                        # another session may take the free name between check and join
             try:
                 self.session = self.box.join(self.box.free_name(host, self.label, session_id=sid), host=host,
