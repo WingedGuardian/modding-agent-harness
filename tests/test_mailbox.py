@@ -1,6 +1,7 @@
 """Messages between agent sessions on one machine (modding_harness.mailbox): the store, liveness and the notice."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -27,6 +28,9 @@ class StoreCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(mailbox.WAKE_ENV, None)
+        args = mock.patch.object(mailbox, "process_args", return_value=None)     # not the window the tests run in
+        args.start()
+        self.addCleanup(args.stop)
 
     def join(self, name, **kw):
         session = self.box.join(name, host=kw.get("host", "claude"), project=kw.get("project", "C:/game"),
@@ -2691,7 +2695,8 @@ class CodexWake(StoreCase):
     def test_the_hosting_program_is_looked_up_until_found_and_then_kept(self):
         self.tool_call()
         self.alice.send(self.name, "ready")
-        with mock.patch.object(mailbox, "codex_program", side_effect=[None, "C:/codex.exe"]) as lookup:
+        with mock.patch.object(mailbox, "codex_program", side_effect=[None, "C:/codex.exe"]) as lookup, \
+                mock.patch.object(mailbox.Mailbox, "unwakeable", return_value=""):   # a sender's look is not counted
             self.assertFalse(self.server.wake_once(queue=self.queue, clock=lambda: self.now))
             self.now += mailbox.CODEX_RETRY_S + 1
             self.assertTrue(self.server.wake_once(queue=self.queue, clock=lambda: self.now))
@@ -3126,21 +3131,23 @@ class CodexResumedFromTheCommandLine(StoreCase):
     way held seven unread messages for five hours, listed as live, because no mailbox tool had been called in it)."""
 
     THREAD = "01a2abe1-b640-7d20-8f91-9e138cd348fb"
-    HOST = {"pid": 4242, "start": "ft:1"}
+    HOST = {"start": "ft:1"}
 
     def setUp(self):
         super().setUp()
         for target, name, value in ((mailbox, "WAKE_GRACE_S", 0), (mailbox, "CODEX_QUIET_S", 0),
-                                    (mailbox, "RESUME_WAIT_S", 0), (mailbox, "codex_log", lambda thread: None),
+                                    (mailbox, "RESUME_WAIT_S", 0), (mailbox, "CODEX_SETTLE_S", 0),
+                                    (mailbox, "codex_log", lambda thread: None),
                                     (mailbox._Waker, "start", lambda waker: None)):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        self.queued = []
+        self.queued, self.pids = [], itertools.count(4242)
 
-    def server(self, args, age=5.0, client="codex-mcp-client"):
+    def server(self, args, age=5.0, client="codex-mcp-client", host=None):
         server = mailbox.Server(self.box, "skyrim", "C:/game")
-        with mock.patch.object(mailbox, "host_process", return_value=self.HOST), \
+        host = host or dict(self.HOST, pid=next(self.pids))                          # each server in its own window
+        with mock.patch.object(mailbox, "host_process", return_value=host), \
                 mock.patch.object(mailbox, "process_args", return_value=args), \
                 mock.patch.object(mailbox, "process_age", return_value=age):
             server.on_initialize({"clientInfo": {"name": client}})
@@ -3165,18 +3172,23 @@ class CodexResumedFromTheCommandLine(StoreCase):
         first = self.server(["codex.exe", "resume", self.THREAD])
         name = first.session.name
         first.close()
-        self.join("claude-skyrim").send(name, "while it was closed")
+        self.join("claude-skyrim").send(name, "sent while it was closed")
         other = self.server(["codex.exe"])
         self.assertNotEqual(other.session.name, name)
-        again = self.server(["codex.exe", "resume", "-c", 'a="b"', self.THREAD])
+        again = self.server(["codex.exe", "resume", self.THREAD, "-c", 'a="b"'])
         self.assertEqual(again.session.name, name)
-        self.assertNotIn("EARLIER", again.session.read())
+        mail = again.session.read()
+        self.assertIn("sent while it was closed", mail)
+        self.assertNotIn("EARLIER", mail)
 
     def test_only_a_resume_that_names_its_conversation_is_taken_from_the_command_line(self):
         for args in (["codex.exe"], ["codex.exe", "resume"], ["codex.exe", "resume", "--last", self.THREAD],
                      ["codex.exe", "fork", self.THREAD], ["codex.exe", "look at " + self.THREAD],
                      ["codex.exe", "resume", "my-session-name"], ["codex.exe", "exec", "resume", self.THREAD],
-                     ["codex.exe", "-c", "resume", self.THREAD], ["C:/tools/other.exe", "resume", self.THREAD],
+                     ["codex.exe", "-c", "resume", self.THREAD], ["codex.exe", "resume", "my-session-name", self.THREAD],
+                     ["codex.exe", "resume", "-c", self.THREAD],
+                     ["codex.exe", "fork", self.THREAD, "resume"], ["codex.exe", "resume", self.THREAD, "--last"],
+                     ["C:/tools/other.exe", "resume", self.THREAD],
                      None):
             with self.subTest(args):
                 self.assertIsNone(self.known(self.server(args)))
@@ -3185,6 +3197,25 @@ class CodexResumedFromTheCommandLine(StoreCase):
         """After /new or /resume inside the window the command line still names the first conversation."""
         self.assertIsNone(self.known(self.server(["codex.exe", "resume", self.THREAD], age=3600)))
         self.assertIsNone(self.known(self.server(["codex.exe", "resume", self.THREAD], age=None)))
+        self.assertIsNone(self.known(self.server(["codex.exe", "resume", self.THREAD], age=-3600)))  # clock set back
+
+    def test_only_the_first_server_of_a_window_trusts_its_command_line(self):
+        """The user opens the wrong conversation and changes to another one a minute later."""
+        host = {"pid": 77, "start": "ft:7"}
+        first = self.server(["codex.exe", "resume", self.THREAD], host=host)
+        name = first.session.name
+        first.close()
+        second = self.server(["codex.exe", "resume", self.THREAD], age=60, host=host)
+        self.assertIsNone(self.known(second))
+        self.assertNotEqual(second.session.name, name)
+
+    def test_a_window_that_just_opened_is_given_time_to_load_before_the_first_wake(self):
+        """Codex only stores a message for a conversation that is not loaded, and the wake would be used up."""
+        server = self.server(["codex.exe", "resume", self.THREAD])
+        self.join("claude-skyrim").send(server.session.name, "waiting already")
+        with mock.patch.object(mailbox, "CODEX_SETTLE_S", 30):
+            self.assertFalse(self.wake(server))
+            self.assertTrue(self.wake(server, later=31))
 
     def test_a_conversation_another_live_server_holds_is_not_claimed_twice(self):
         first = self.server(["codex.exe", "resume", self.THREAD])
@@ -3202,16 +3233,29 @@ class CodexResumedFromTheCommandLine(StoreCase):
         self.join("claude-skyrim").send(server.session.name, "the next morning")
         self.assertTrue(self.wake(server, later=mailbox.CODEX_WAKE_ACTIVE_S * 3))
 
+    def test_the_time_limit_is_told_for_the_background_server_and_not_for_a_window(self):
+        sender, asker = self.join("claude-skyrim"), self.server(None, client="opencode")
+        for args, limited in ((["codex.exe", "resume", self.THREAD], False), (["codex.exe", "app-server"], True)):
+            with self.subTest(args), mock.patch.object(mailbox, "codex_program", return_value="codex"):
+                server = self.server(args)
+                server.call("sessions", {}, {"threadId": self.THREAD[:-1] + str(int(limited))})
+                name = server.session.name
+                line = next(x for x in asker.call("sessions", {}).splitlines() if x.startswith(name + " "))
+                for text in (sender.send(name, "hello"), line):
+                    self.assertEqual("in the last 8 hours" in text, limited, text)
+
     def test_codex_background_server_keeps_the_time_limit(self):
         """A conversation left loaded there has no window to show its turns."""
         for last, args in (("a", ["codex.exe", "app-server", "--listen", "unix://"]), ("c", None),
-                           ("d", ["C:/tools/other.exe"])):
+                           ("d", ["C:/tools/other.exe"]), ("e", ["codex.exe", "mcp-server"]),
+                           ("f", ["codex.exe", "exec", "a task"])):
             with self.subTest(args):
                 server = self.server(args)
                 thread = self.THREAD[:-1] + last
                 server.call("sessions", {}, {"threadId": thread})
                 self.join("claude-" + thread[-1]).send(server.session.name, "hello")
                 self.assertFalse(self.wake(server, later=mailbox.CODEX_WAKE_ACTIVE_S * 3))
+                self.assertNotIn("window", self.box.record(server.session.name))
 
     def test_another_host_is_never_given_a_codex_conversation(self):
         self.assertIsNone(self.known(self.server(["codex.exe", "resume", self.THREAD], client="opencode")))
@@ -3226,6 +3270,9 @@ class WhatASenderIsTold(StoreCase):
         self.asker = mailbox.Server(self.box, "souls", "C:/souls")
         self.asker.on_initialize({"clientInfo": {"name": "opencode"}})
         self.addCleanup(self.asker.close)
+        self.program = mock.patch.object(mailbox, "codex_program", return_value="codex.exe")
+        self.program.start()
+        self.addCleanup(self.program.stop)
 
     def listed(self, name):
         return next(line for line in self.asker.call("sessions", {}).splitlines() if line.startswith(name + " "))
@@ -3236,7 +3283,7 @@ class WhatASenderIsTold(StoreCase):
     def test_a_codex_session_whose_conversation_is_known_will_be_woken(self):
         self.join("codex-skyrim", host="codex", session_id="thread-0001")
         answer, line = self.told("codex-skyrim")
-        self.assertIn("will be woken", answer)
+        self.assertIn("should be woken", answer)
         self.assertNotIn("cannot be woken", answer + line)
 
     def test_a_codex_session_whose_conversation_is_unknown_cannot_and_the_reason_is_given(self):
@@ -3255,9 +3302,26 @@ class WhatASenderIsTold(StoreCase):
     def test_a_claude_session_is_woken_only_where_its_turn_end_hook_has_run(self):
         self.join("claude-x4")
         self.assertIn("cannot be woken", self.told("claude-x4")[0])
-        (self.base / "wake").mkdir(exist_ok=True)
-        (self.base / "wake" / "claude-x4.turn").write_text("{}", encoding="utf-8")
-        self.assertIn("will be woken", self.told("claude-x4")[0])
+        turn = self.base / "wake" / "claude-x4.turn"
+        turn.parent.mkdir(exist_ok=True)
+        turn.write_text("{}", encoding="utf-8")
+        self.assertIn("should be woken", self.told("claude-x4")[0])
+        with mock.patch.object(mailbox, "process_age", return_value=-60):            # it was resumed since
+            self.assertIn("cannot be woken", self.told("claude-x4")[0])
+        old = time.time() - mailbox.WAIT_MAX_S - 60                                  # its waiter has ended
+        os.utime(turn, (old, old))
+        self.assertIn("cannot be woken", self.told("claude-x4")[0])
+
+    def test_a_codex_whose_program_cannot_be_asked_for_a_wake_says_so(self):
+        self.join("codex-skyrim", host="codex", session_id="thread-0001")
+        with mock.patch.object(mailbox, "codex_program", return_value=None):
+            for text in self.told("codex-skyrim"):
+                self.assertIn("cannot be woken", text)
+
+    def test_a_switch_in_the_senders_own_environment_says_nothing_about_the_receiver(self):
+        self.join("codex-skyrim", host="codex", session_id="thread-0001")
+        with mock.patch.dict(os.environ, {mailbox.WAKE_ENV: "off"}):
+            self.assertIn("should be woken", self.told("codex-skyrim")[0])
 
     def test_waking_switched_off_is_named_as_the_reason(self):
         self.join("codex-skyrim", host="codex", session_id="thread-0001")
@@ -3284,7 +3348,16 @@ class WhatASenderIsTold(StoreCase):
         self.assertIn("ask the user to open it", answer)
         self.assertNotIn("woken", answer + line)
         self.join("codex-x4", host="codex").close()                                  # nor why it could not be
-        self.assertNotIn("woken", "".join(self.told("codex-x4")))
+        answer, line = self.told("codex-x4")
+        self.assertNotIn("woken", answer + line)
+        self.assertNotIn("open it", answer)                         # it would come back under another name
+
+    def test_a_conversation_that_runs_under_another_name_is_to_be_written_to_there(self):
+        session = self.join("codex-skyrim", host="codex", session_id="thread-0001")
+        session.rename("codex-reviewer")
+        answer = self.alice.send("codex-skyrim", "hello")
+        self.assertIn("Send to codex-reviewer", answer)
+        self.assertNotIn("open it", answer)
 
     def test_the_sender_sees_how_much_of_its_own_mail_is_still_unread(self):
         receiver = self.join("codex-skyrim", host="codex", session_id="thread-0001")
@@ -3304,7 +3377,8 @@ class CodexSessionLogs(StoreCase):
     def log(self, days, suffix=""):
         began = int(self.THREAD.replace("-", "")[:12], 16) / 1000 + days * 86400
         path = self.base.parent / "codex" / "sessions" / time.strftime("%Y/%m/%d", time.localtime(began)) / (
-            "rollout-{}-{}{}.jsonl".format(time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(began)), self.THREAD, suffix))
+            "rollout-{}-{}{}.jsonl".format(time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(began)), self.THREAD,
+                                           suffix))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
         return path

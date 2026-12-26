@@ -327,11 +327,13 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   under one process (measured, Codex 0.179 with the 0.180 daemon), so a Codex session recorded under another
   conversation is never matched by process. Codex conversations whose id is not known yet (see waking, below) are
   still matched by process, and under the background server they see each other's MAILBOX line until it is.
-- **The sender is told what will happen.** `send` answers that an idle receiver will be woken, that it cannot be
-  woken and why (its conversation is not known yet, its host has no route, waking is off, it reached its limit), or
-  that it is closed, with its unread count, so that the sender can ask the user to open it. `sessions` says the same
-  for each running session and how many of the asker's own messages are still unread. It says what the mailbox can
-  see: a Codex that refuses a wake, or a turn-end hook taken out since it last ran, is not noticed.
+- **The sender is told what will happen.** `send` answers that an idle receiver should be woken, that it cannot be
+  woken and why (its conversation is not known yet, its host has no route, no turn of a Claude Code session has ended
+  since it started or in the last six hours, waking is off, it reached its limit), or that it is closed, with its
+  unread count, so that the sender can ask the user to open it. `sessions` marks each running session that cannot be
+  woken, or only on a condition, and says how many of the asker's own messages are still unread. Both say what the
+  mailbox can see: a Codex that refuses a wake, a turn-end hook taken out since it last ran, or waking switched off
+  in the receiver's own environment is not noticed.
 - **An idle session can be woken.** Mail then starts a turn in the receiving session (measured on Claude Code
   2.1.358 and codex-cli 0.179.0):
   - Claude Code: a turn-end (`Stop`) hook marked `asyncRewake`, with a `timeout` longer than six hours, runs
@@ -345,11 +347,13 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     within the limits below: each woken turn's end starts a new waiter.
   - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
     hosts it (nothing is searched for on PATH; not on macOS, where the hosting program cannot be asked for). It
-    knows the thread from the window's own command line (`codex resume <id>`, read once, and only when the server
-    starts within three minutes of its window: later the user may have changed conversation in it), else from that
-    conversation's first mailbox tool call. A Codex started any other way (`codex`, `codex resume --last`, the
-    resume picker, a session name) is therefore not woken until it has used the mailbox; not on macOS either.
-    A Codex window can be woken for as long as it is open. A conversation in Codex's background server is woken only
+    knows the thread from the window's own command line (`codex resume <id> ...`, read once, by the first mailbox
+    server of that window and only within three minutes of its opening: after that the user may have changed
+    conversation in it), else from that conversation's first mailbox tool call. A Codex started any other way
+    (`codex`, `codex resume --last`, the resume picker, a session name) is therefore not woken until it has used the
+    mailbox. A window that just opened is left alone for 30 seconds, since Codex only stores a message for a
+    conversation that is not loaded yet. A Codex window can be woken for as long as it is open, within the limits
+    below: two open windows can go on answering each other with nobody there, up to 20 wakes a day each. A conversation in Codex's background server is woken only
     within eight hours of its last mailbox tool call (15 minutes more when a wake was held back), and
     the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
     Codex's background server has no window to show its turns. So such a session is not woken once eight hours
@@ -395,8 +399,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     than eight hours after the newest wake. A message queued for a
     Codex conversation that is not loaded is stored by Codex and runs when the conversation is next resumed
     (measured), so a wake line can be the first thing a resumed conversation sees. The Codex route was measured
-    on conversations loaded in Codex's background server; an open interactive window, and one started with
-    `--no-daemon`, were not measured.
+    on conversations loaded in Codex's background server and, on codex-cli 0.179.0, on two windows opened with
+    `codex resume <id>` that had not had a turn yet: one idle for 40 seconds, one handed the message 2 seconds after
+    it opened. Both ran it and showed the answer. A window started with `--no-daemon` was not measured.
   - A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as
     passing Python's own exit code through), have it start Python directly (the waiter finds its session through
     its own parent processes), and test that it maps only exit 10 to the wake signal.
