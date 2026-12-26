@@ -499,15 +499,16 @@ class Mailbox:
         """Every other name this conversation left behind (a second window, a server that started while the old one
         still held the name, a stand-in) is folded into the one it holds now. A name it would return to BEFORE that
         one gives only its mail: it stays the conversation's, or the first or chosen name would be lost to whichever
-        window happened to look. True when nothing is left to move."""
+        window happened to look. True when nothing is left to move, now or later: a name that was kept can still
+        get mail, so the caller looks again."""
         rows, done = self._conversation(host, session_id), True
         names = [name for name, _, _ in rows]
         if into not in names:
             return False                                    # INTO's own record says otherwise, or cannot be read
         for rank, (name, live, rec) in enumerate(rows):
             if name != into:
-                done = not live and self.fold(name, into, token=rec.get("token"),
-                                              keep=rank < names.index(into)) and done
+                keep = rank < names.index(into)
+                done = not live and self.fold(name, into, token=rec.get("token"), keep=keep) and not keep and done
         return done
 
     def adopt(self, name: str, session_id) -> None:
@@ -1179,7 +1180,7 @@ class Session:
         except BaseException:
             stack.__exit__(None, None, None)
             raise
-        old, old_name = self._lock, self.name
+        old, old_name, old_written = self._lock, self.name, self._written
         self._lock, self.name, self._meta, self._token = stack, name, dict(meta, about=about), token
         self._written = dict(record)
         if old is not None:
@@ -1192,8 +1193,8 @@ class Session:
                 # The conversation never returns to the name it leaves (`left`), and the record says where it went,
                 # for a sender who still has the old one. The conversation id stays until `fold` has moved the mail:
                 # cleared here, mail whose move fails could never be found again. Written while its lock is held.
-                left = self.box.record(old_name)
-                if left is not None:
+                left = self.box.record(old_name) or dict(old_written)
+                if left:
                     left.update(left=True, renamed_to=name, renamed_token=token)
                     if _stand_in:
                         left["stand_in"] = True
@@ -1223,7 +1224,7 @@ class Session:
 
     def _take_same(self, meta, chosen=False) -> None:
         about = one_line(meta.get("about"), MAX_ABOUT)
-        rec = self.box.record(self.name) or dict(self._written)
+        rec = self.box.record(self.name) or dict(self._written, session_id=meta.get("session_id"))
         rec.update(about=about, joined=_now(), token=self._token)    # the same membership: its mail stays its own
         if chosen:
             rec["chosen"] = True                                     # keeping a name on purpose is choosing it
@@ -1245,7 +1246,7 @@ class Session:
         answer = self.box.deliver(self.name, to, text)
         rec = self.box.record(self.name)
         if rec is not None and rec.get("used") is not True:   # a receiver was shown this name and may answer it
-            rec["used"] = True
+            rec["used"] = self._written["used"] = True
             try:
                 _write_json(self.box._dir("sessions") / (self.name + ".json"), rec)
             except OSError:
@@ -1550,10 +1551,11 @@ class Server:
                   .format(was, self.session.name))
 
     def _names_before(self, thread) -> list:
-        """[(name, live)] of this conversation's names that it would return to before the one held now."""
+        """[(name, live)] of this conversation's names that it would return to before the one held now; None when
+        the held one is not among them just now (its record cannot be read)."""
         rows = self.box.conversation("codex", thread)
         names = [name for name, _ in rows]
-        return rows[:names.index(self.session.name)] if self.session.name in names else []
+        return rows[:names.index(self.session.name)] if self.session.name in names else None
 
     def _take_back_name(self) -> None:
         """This Codex conversation has a name it returns to before the one this server holds (it started under a
@@ -1562,10 +1564,9 @@ class Server:
         after TAKE_BACK_TRIES the next such name that nobody holds is taken, and if there is none the session is
         told its mail is split. Never moves to a name that ranks after the one it holds."""
         thread, stand_in = self._take_back, self.session.name
-        held = self.box.record(stand_in)
-        if held is None:
-            return                      # whether it was chosen cannot be read just now: the next call looks again
-        before = self._names_before(thread)
+        held, before = self.box.record(stand_in), self._names_before(thread)
+        if held is None or before is None:
+            return                      # chosen or not, first or not: not readable just now, the next call looks again
         if not before or held.get("chosen") is True:
             self._take_back = None      # nothing ranks before it, or the session chose this name: it is never swapped
             return
@@ -1676,8 +1677,8 @@ class Server:
             if old != self.session.name:
                 # Its unread mail comes along: no session is given the old name any more, so nobody would read it.
                 if not self.box.fold(old, into=self.session.name, token=token):
-                    known = bool((self.box.record(old) or {}).get("session_id"))
-                    self._gather = self._gather or known
+                    known = bool((self.box.record(self.session.name) or {}).get("session_id"))
+                    self._gather = True                             # ends by itself without a conversation id
                     if self.box.unread(old):
                         left = " {} unread message(s) could not be moved from {} just now; {}.".format(
                             self.box.unread(old), old, "your next mailbox calls try again" if known else

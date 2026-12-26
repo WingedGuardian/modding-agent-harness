@@ -2031,6 +2031,8 @@ class NamesAreIdentities(StoreCase):
         mail = second.call("read", {})
         self.assertIn("sent to the first window", mail)
         self.assertNotIn("EARLIER session", mail)
+        self.join("codex-y", host="codex").send("claude-gateway", "sent there once more")    # after the first gather
+        self.assertIn("sent there once more", second.call("read", {}))
         second.close()
         self.assertEqual(self.server(sid="conversation-a").session.name, "claude-gateway")
         self.assertEqual(self.box.record("claude-gateway")["about"], "the gateway work")
@@ -2111,6 +2113,52 @@ class NamesAreIdentities(StoreCase):
             server.call("sessions", {}, {"threadId": self.THREAD})
         server.call("sessions", {}, {"threadId": self.THREAD})
         self.assertEqual(server.session.name, "codex-souls")
+
+    def failing_once(self, name, on):
+        """Mailbox.record that cannot read NAME on its ON-th look at it."""
+        record, looks = self.box.record, []
+
+        def read(which):
+            looks.append(which)
+            return None if which == name and looks.count(name) == on else record(which)
+
+        return mock.patch.object(self.box, "record", read)
+
+    def test_a_rebuilt_record_keeps_the_conversation_clear_started(self):
+        session = self.server(sid="before-clear")
+        self.box.adopt(session.session.name, "after-clear")
+        with self.failing_once(session.session.name, on=2):                          # rename reads it, then loses it
+            session.call("join", {"about": "still here"})
+        self.assertEqual(self.box.record(session.session.name)["session_id"], "after-clear")
+
+    def test_a_take_back_goes_on_when_the_held_record_was_unreadable_for_a_moment(self):
+        first = self.server("codex-mcp-client")
+        first.call("sessions", {}, {"threadId": self.THREAD})
+        first.close()
+        back = self.server("codex-mcp-client")
+        with mock.patch.object(back, "_names_before", return_value=None):
+            back.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(back.session.name, "codex-skyrim-2")
+        back.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(back.session.name, "codex-skyrim")
+
+    def test_a_name_left_while_its_record_was_unreadable_is_still_marked_as_left(self):
+        session = self.server(sid="conversation-a")
+        session.call("join", {"name": "claude-first-choice"})
+        with mock.patch.object(self.box, "fold", return_value=False), \
+                self.failing_once("claude-first-choice", on=2):
+            session.call("join", {"name": "claude-second-choice"})
+        self.assertTrue(self.box.record("claude-first-choice")["left"])
+        session.close()
+        self.assertEqual(self.server(sid="conversation-a").session.name, "claude-second-choice")
+
+    def test_a_rebuilt_record_still_says_the_session_sent_mail(self):
+        self.join("codex-x", host="codex")
+        session = self.server(sid="conversation-a")
+        session.session.send("codex-x", "hello")
+        with self.failing_once(session.session.name, on=2):
+            session.call("join", {"about": "still here"})
+        self.assertTrue(self.box.record(session.session.name)["used"])
 
     def test_a_record_that_stopped_while_prune_was_looking_is_kept(self):
         self.join("claude-skyrim").close()
