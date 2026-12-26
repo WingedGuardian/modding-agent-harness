@@ -384,30 +384,37 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     its own parent processes), and test that it maps only exit 10 to the wake signal.
 - **A name stays with its conversation.** Senders remember names, so a name that has a session record is not
   handed to another session: a new session gets the next number.
-  - **Coming back.** A Claude Code conversation takes its own name again at start (resume, `/mcp` reconnect),
-    matched by the host's conversation id, with its `about` line and its mail; it waits up to two seconds for its
-    old server to let go of the name. A Codex conversation does so at its first mailbox tool call, which is when
-    its server learns the thread: until then it runs under a stand-in name, and the call in which it changes says
-    so. A stand-in, and any second name the conversation ran under (a second window), hands its unread mail to the
-    name the conversation held first, and its record then says where the conversation went.
-  - **Renaming.** A session that renames itself with `join` comes back under the new name; the old name's record
-    points to it. A name a session chose is never swapped for an earlier one.
-  - **One Codex server, another conversation.** When Codex changes thread on a running server, the name it held
-    stays the first conversation's, with its mail; the server moves to the other conversation's own name, or a new
-    one.
+  - **Coming back.** A Claude Code conversation takes a name of its own again at start (resume, `/mcp` reconnect),
+    matched by the host's conversation id, with that name's `about` line and mail. It returns to a name it chose
+    with `join` if it has one, else to the name it held first; it waits up to two seconds for that name when its
+    old server still holds it, and takes its next free name after that. A Codex conversation does the same at its
+    first mailbox tool call, which is when its server learns the thread: until then it runs under a stand-in name,
+    it keeps trying over its next calls while its name is held, and the call in which its name changes says so.
+  - **Several names.** A stand-in, and any other name the conversation ran under (a second window), hands its
+    unread mail to the name the conversation holds now; its record then says where the conversation went. A
+    message that could not be moved stays where it was, listed, and is tried again.
+  - **Renaming.** A session that renames itself with `join` returns to the new name; the old name's record points
+    to it for as long as that membership holds the new name. A name a session chose is not swapped for an
+    automatic one.
+  - **One Codex server, another conversation.** When Codex changes thread on a running server, the server moves to
+    the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
+    with its mail. If no name can be taken at that moment the tool call is refused and nothing is read or sent;
+    the next call tries again.
   - **`/clear`** keeps the server and the name, and starts a new conversation id. Claude Code's turn-end hook tells
     the record, so the conversation `/clear` started is the one that returns to the name. Where that hook does not
-    run (waking off, an older Claude Code), the name returns to the conversation from before `/clear`.
+    run (waking off, an older Claude Code), the name returns to the conversation from before `/clear`. A
+    conversation switched to in place that already has a name of its own does not take the running one.
   - **Sending to a name that is not running** is answered with that fact, the name its conversation runs under now
-    if it moved, and the sessions of that host running in the same folder with their `about` lines. The mail is
-    kept, and is the conversation's own when it returns. A different session that takes the name with `join` reads
-    it marked as sent to an earlier session under that name ("background only, not a request to you"), and the
-    MAILBOX line says how many.
+    if it moved and is running, and the sessions of that host running in the same folder with their `about` lines.
+    The mail is kept for the conversation that returns to that name. A different session that takes the name with
+    `join` reads it marked as sent to an earlier session under that name ("background only, not a request to
+    you"), and the MAILBOX line says how many.
   - **Not covered.** A host that names no conversation (OpenCode, Antigravity, Codex before its first mailbox tool
     call) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
     shown unmarked.
-- **Records lapse.** A stopped session's record is deleted 30 days after it last joined, or after 2 days when it
-  never set an `about` line and never received mail; never while it has unread mail. `sessions` leaves stopped
+- **Records lapse.** A stopped session's record is deleted 30 days after it last joined or stopped (a process that
+  was killed counts from its last join). That is 2 days for a session nobody can have meant: no `about` line, no
+  mail sent or read, no forwarding name. A record with unread mail is never deleted. `sessions` leaves stopped
   sessions with no `about` line, no unread mail and no forwarding name out of its list and says how many. Past
   999 numbered names a session gets a name with a random ending.
 - **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`

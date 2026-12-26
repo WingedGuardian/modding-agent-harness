@@ -21,8 +21,8 @@ Store (per user, outside every install; MODDING_HARNESS_MAILBOX_DIR overrides it
                                 .lock guards it, .waiter is held by the one process waiting to wake it,
                                 .turn names the newest turn's waiter; wake/OFF turns waking off for everyone
 Everything here is disposable by declaration at creation (README.txt in the folder says so): read messages are
-deleted after READ_KEEP_DAYS, and a session record with no unread mail after RECORD_KEEP_DAYS without a join.
-Unread mail is kept.
+deleted after READ_KEEP_DAYS, and a stopped session's record with no unread mail RECORD_KEEP_DAYS after it last
+joined or stopped (BARE_KEEP_DAYS for one nobody can have meant: see prune). Unread mail is kept.
 
 The per-prompt notice (`notice`, run from a host's prompt hook) finds the hook's own session by the host's id for
 the conversation (Claude Code: CLAUDE_CODE_SESSION_ID; Codex: the thread id it sends in every tool call's _meta),
@@ -106,8 +106,9 @@ LAUNCHERS = {"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "u
 FIELD_CAP = 200                    # characters of one shown field (project, time, host, about)
 README = ("Messages between agent sessions on this machine (modding-agent-harness mailbox).\n"
           "Disposable by declaration: read messages are deleted {} days after reading; session records with no\n"
-          "unread mail {} days after their last join ({} days for a session that set no `about` line and never\n"
-          "received mail). Unread messages are kept.\n").format(READ_KEEP_DAYS, RECORD_KEEP_DAYS, BARE_KEEP_DAYS)
+          "unread mail {} days after the session last joined or stopped ({} days for a session that set no\n"
+          "`about` line and neither sent nor received mail). Unread messages are kept.\n").format(
+              READ_KEEP_DAYS, RECORD_KEEP_DAYS, BARE_KEEP_DAYS)
 
 
 class Refused(Exception):
@@ -367,12 +368,16 @@ class Mailbox:
     def _ensure(self) -> None:
         self._dir()
         readme = self.base / "README.txt"
-        if not readme.exists():
-            try:
-                with open(readme, "x", encoding="utf-8", newline="\n") as stream:
-                    stream.write(README)
-            except FileExistsError:
-                pass
+        try:
+            if readme.read_text(encoding="utf-8") == README:
+                return
+        except (OSError, ValueError):
+            pass
+        try:                                                # also when an older copy wrote other retention rules
+            with open(readme, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(README)
+        except OSError:
+            pass
 
     # -- liveness
     def _lock_path(self, name) -> Path:
@@ -402,12 +407,24 @@ class Mailbox:
             if (rec is not None and NAME_RE.match(path.stem) and rec.get("host") == host
                     and rec.get("session_id") == session_id):
                 since = rec.get("since_ns")
-                rows.append((since if type(since) is int else 0, path.stem, self.live(path.stem)))
-        return [(name, live) for _, name, live in sorted(rows)]
+                # A name the session chose with `join` comes before any the server picked by itself.
+                rows.append((rec.get("chosen") is not True, since if type(since) is int else 0, path.stem,
+                             self.live(path.stem)))
+        return [(name, live) for _, _, name, live in sorted(rows)]
 
     def name_of(self, host: str, session_id):
-        """The name a conversation of HOST held when it last ran here and that nobody holds now, else None."""
+        """The name a conversation of HOST returns to: its first one (conversation's order) when nobody holds it
+        now, else its next one nobody holds, else None."""
         return next((name for name, live in self.conversation(host, session_id) if not live), None)
+
+    def touch(self, host: str, session_id) -> None:
+        """A conversation that is starting again keeps its records: retention counts from the last join or stop,
+        and prune runs before the join."""
+        for name, _ in self.conversation(host, session_id):
+            try:
+                os.utime(self.base / "sessions" / (name + ".json"))
+            except OSError:
+                pass
 
     def free_name(self, host: str, label: str, session_id=None) -> str:
         """The name for a session that is starting. A conversation that ran here before (a resume, a reconnect)
@@ -431,27 +448,37 @@ class Mailbox:
         name the conversation once ran under): move its unread mail to INTO and leave NAME's record saying where the
         conversation went, so a sender who still has NAME is told. Mail sent to the membership TOKEN was this
         conversation's and becomes INTO's own; anything else in that inbox keeps reading as an earlier session's.
-        False when NAME is held or cannot be written just now: its mail then waits there, unread and listed."""
+        False when NAME is held or a message could not be moved just now: what is left waits there, unread and
+        listed, the record still stands for the conversation, and the caller tries again."""
         try:
             with locking.exclusive(self._lock_path(name), wait=1.0):
                 target = (self.record(into) or {}).get("token")
-                inbox = self.base / "inbox" / name
+                target = target if isinstance(target, str) else None
+                inbox, moved_all = self.base / "inbox" / name, True
                 for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else ():
-                    msg = _read_json(path)
+                    msg, copy = _read_json(path), self._dir("inbox", into) / path.name
                     if msg is None:
+                        moved_all = False
                         continue
                     msg["to"] = into
                     if token is not None and msg.get("for") == token:
-                        msg["for"] = target if isinstance(target, str) else None
-                    _write_json(self._dir("inbox", into) / path.name, msg)
-                    path.unlink()
+                        msg["for"] = target
+                    try:
+                        _write_json(copy, msg)
+                        try:
+                            path.unlink()
+                        except OSError:                     # a reader has it open: not in both inboxes
+                            copy.unlink(missing_ok=True)
+                            raise
+                    except OSError:
+                        moved_all = False
                 rec = self.record(name)
-                if rec is not None:
-                    rec.update(session_id=None, renamed_to=into)
+                if rec is not None and moved_all:
+                    rec.update(session_id=None, renamed_to=into, renamed_token=target)
                     _write_json(self.base / "sessions" / (name + ".json"), rec)
                 self._mark(name)
             self._mark(into)
-            return True
+            return moved_all
         except (TimeoutError, OSError):
             return False
 
@@ -470,6 +497,8 @@ class Mailbox:
         if (rec is None or rec.get("host") != "claude" or not (isinstance(session_id, str) and session_id)
                 or rec.get("session_id") == session_id):
             return
+        if any(other != name for other, _ in self.conversation("claude", session_id)):
+            return      # that conversation has a name of its own: it was switched to in place, and NAME's stays put
         rec["session_id"] = session_id
         try:
             _write_json(self.base / "sessions" / (name + ".json"), rec)
@@ -495,10 +524,16 @@ class Mailbox:
             if rec is None or not NAME_RE.match(path.stem):
                 continue
             moved = rec.get("renamed_to")
+            moved = moved if isinstance(moved, str) and NAME_RE.match(moved) else ""
+            # The forwarding name counts only while the membership it named still holds it: a different session
+            # under that name is not where this conversation went.
+            if moved and isinstance(rec.get("renamed_token"), str) and \
+                    (self.record(moved) or {}).get("token") != rec["renamed_token"]:
+                moved = ""
             rows.append({"name": path.stem, "live": self.live(path.stem), "host": one_line(rec.get("host"), 32),
                          "project": one_line(rec.get("project")), "about": one_line(rec.get("about"), MAX_ABOUT),
                          "joined": one_line(rec.get("joined"), 40), "unread": self.unread(path.stem),
-                         "renamed_to": moved if isinstance(moved, str) and NAME_RE.match(moved) else ""})
+                         "renamed_to": moved})
         return rows
 
     # -- messages
@@ -636,8 +671,10 @@ class Mailbox:
         return "\n".join([head] + out)
 
     def prune(self, now=None) -> int:
-        """Delete read messages past READ_KEEP_DAYS and session records past RECORD_KEEP_DAYS (not live, no unread
-        mail). Disposable by declaration at creation (README.txt); unread mail is never deleted."""
+        """Delete read messages past READ_KEEP_DAYS and stopped sessions' records past RECORD_KEEP_DAYS, or past
+        BARE_KEEP_DAYS when nobody can have meant the session: no `about` line, never sent or received mail, no
+        forwarding name. Counted from the last join or stop. Disposable by declaration at creation (README.txt);
+        unread mail is never deleted, nor the record of a session that has some."""
         now = time.time() if now is None else now
         removed = 0
         pending = self.base / "pending"
@@ -667,7 +704,8 @@ class Mailbox:
                 rec = _read_json(path) or {}
                 had_mail = any((self.base / "read" / name).glob("*.json")) if (self.base / "read" / name).is_dir() \
                     else False
-                if one_line(rec.get("about"), MAX_ABOUT) or had_mail:
+                if (one_line(rec.get("about"), MAX_ABOUT) or had_mail or rec.get("used") is True
+                        or rec.get("renamed_to")):
                     continue
             try:                                            # hold the name while deleting: a session joining now waits
                 with locking.exclusive(self._lock_path(name), wait=0):
@@ -1076,9 +1114,10 @@ class Session:
     def __init__(self, box: Mailbox, name: str):
         self.box, self.name, self._lock, self._meta, self._token = box, name, None, {}, None
 
-    def _take(self, name, _moved=False, **meta) -> None:
+    def _take(self, name, _moved=False, _chosen=False, **meta) -> None:
         """Hold NAME. `_moved`: this server now serves ANOTHER conversation (Codex changed thread on it): the name it
-        leaves stays that conversation's, untouched, and nothing of its membership comes along."""
+        leaves stays that conversation's, untouched, and nothing of its membership comes along. `_chosen`: the
+        session picked NAME itself with `join`."""
         check_name(name)
         stack = locking.exclusive(self.box._lock_path(name), wait=0.2)     # outlasts another process's probe
         try:
@@ -1101,6 +1140,10 @@ class Session:
                   "about": about,
                   "joined": _now(), "pid": os.getpid(), "host_process": meta.get("host_process"),
                   "session_id": meta.get("session_id"), "token": token, "since_ns": since}
+        if _chosen or (same and prev.get("chosen") is True):
+            record["chosen"] = True
+        if same and prev.get("used") is True:
+            record["used"] = True
         try:
             _write_json(self.box._dir("sessions") / (name + ".json"), record)
         except BaseException:
@@ -1114,7 +1157,7 @@ class Session:
                 # where it went, for a sender who still has the old one. Written while its lock is still held.
                 left = self.box.record(old_name)
                 if left is not None:
-                    left.update(session_id=None, renamed_to=name)
+                    left.update(session_id=None, renamed_to=name, renamed_token=token)
                     try:
                         _write_json(self.box._dir("sessions") / (old_name + ".json"), left)
                     except OSError:
@@ -1127,7 +1170,7 @@ class Session:
                 except OSError:
                     pass
 
-    def rename(self, name, about=None) -> None:
+    def rename(self, name, about=None, chosen=False) -> None:
         meta = dict(self._meta)
         current = (self.box.record(self.name) or {}).get("session_id")     # a hook may have told the record (adopt)
         if isinstance(current, str) and current:
@@ -1137,7 +1180,7 @@ class Session:
         if name == self.name:
             self._take_same(meta)
             return
-        self._take(name, **meta)
+        self._take(name, _chosen=chosen, **meta)
 
     def _take_same(self, meta) -> None:
         about = one_line(meta.get("about"), MAX_ABOUT)
@@ -1163,13 +1206,25 @@ class Session:
         self._meta = meta
 
     def send(self, to, text) -> str:
-        return self.box.deliver(self.name, to, text)
+        answer = self.box.deliver(self.name, to, text)
+        rec = self.box.record(self.name)
+        if rec is not None and rec.get("used") is not True:   # a receiver was shown this name and may answer it
+            rec["used"] = True
+            try:
+                _write_json(self.box._dir("sessions") / (self.name + ".json"), rec)
+            except OSError:
+                pass
+        return answer
 
     def read(self, limit=READ_LIMIT) -> str:
         return self.box.take(self.name, limit, token=self._token)
 
     def close(self) -> None:
         if self._lock is not None:
+            try:                                            # retention counts from the stop, where one was seen
+                os.utime(self.box.base / "sessions" / (self.name + ".json"))
+            except OSError:
+                pass
             lock, self._lock = self._lock, None
             lock.__exit__(None, None, None)
             try:
@@ -1244,7 +1299,10 @@ class Server:
         self._state = threading.Lock()              # the waker thread and the tool calls both change the above
         # A name this server picked by itself may be swapped for the conversation's earlier one; a name the session
         # chose with `join` never is. `_take_back`: the Codex thread whose earlier name is still to be taken back.
-        self._auto_name, self._take_back, self._take_back_tries, self._renamed_from = True, None, 0, None
+        self._auto_name, self._take_back, self._take_back_tries = True, None, 0
+        # Said once, at the front of a tool answer: what happened to this session's name. Stand-in names whose mail
+        # is still to be moved over: [(name, its membership)].
+        self._notice, self._folds = "", []
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1255,15 +1313,16 @@ class Server:
         # variable, and recording it would show that Codex session's mail to the Claude session.
         sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or None) if host == "claude" else None
         try:
+            self.box.touch(host, sid)              # this conversation's own records are not what lapses now
             self.box.prune()                       # first: records that lapsed free their names
         except OSError:
             pass
         # A resume or reconnect starts this server while the old one may still hold the conversation's name (Windows
-        # lets go of a dead process's lock late): wait a moment for it, not straight on to a second name.
+        # lets go of a dead process's lock late): wait a moment for its FIRST name, not straight on to another.
         deadline = time.monotonic() + RESUME_WAIT_S
         while sid and time.monotonic() < deadline:
             names = self.box.conversation(host, sid)
-            if not names or any(not live for _, live in names):
+            if not names or not names[0][1]:
                 break
             time.sleep(0.2)
         for _ in range(10):                        # another session may take the free name between check and join
@@ -1298,6 +1357,7 @@ class Server:
         CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, or a failure is recent."""
         session = self.session
         thread = session._meta.get("session_id") if session is not None else None
+        seen = (thread, session.name, session._token) if session is not None else None
         if not thread or not (self.box.base / "pending" / session.name).exists():
             return False
         at = clock()
@@ -1313,7 +1373,9 @@ class Server:
         if not program:
             self._retry_after = at + CODEX_RETRY_S          # look for the program again later, not every two seconds
             return False
-        reserved = self.box.reserve_wake(session.name, now=now, token=session._token)
+        if seen != (session._meta.get("session_id"), session.name, session._token):
+            return False                                    # the server changed conversation or name meanwhile
+        reserved = self.box.reserve_wake(seen[1], now=now, token=seen[2])
         if not reserved:
             return False
         with self._state:
@@ -1323,7 +1385,7 @@ class Server:
             # Marked as woken BEFORE the command runs: the woken turn's first call can arrive while it is exiting.
             self._woke_at, self._answered, self._turns_at_wake = at, False, frozenset(self._turns)
             self._expecting += 1
-        outcome = queue(thread, WAKE_LINE.format(name=session.name), program)   # not under the lock: see above
+        outcome = queue(thread, WAKE_LINE.format(name=seen[1]), program)   # not under the lock: see above
         if outcome == QUEUED:
             return True
         with self._state:
@@ -1394,44 +1456,63 @@ class Server:
             thread = None
         known = self.session._meta.get("session_id")
         if (thread and thread != known) or self.host != "codex":
-            try:
-                if thread and known and self.host == "codex":
-                    self._serve_another_conversation(thread)
-                else:
+            if thread and known and self.host == "codex":
+                self._serve_another_conversation(thread)     # refuses the call when it cannot: see there
+            else:
+                try:
                     self.session.set_session_id(thread or known, host="codex")
                     if thread and self._auto_name:
                         self._take_back, self._take_back_tries = thread, 0
-                self.host = "codex"                          # only once its record says so
-            except (OSError, ValueError):                    # the tool call still answers; the next one tries again
-                pass
+                    self.host = "codex"                      # only once its record says so
+                except (OSError, ValueError):                # the tool call still answers; the next one tries again
+                    pass
         if self._take_back:
             self._take_back_name()
+        self._folds = [(name, token) for name, token in self._folds
+                       if not self.box.fold(name, into=self.session.name, token=token)]
         self._start_waker()
 
     def _serve_another_conversation(self, thread) -> None:
         """Codex changed thread on this server. The name it held stays the first conversation's, with its mail and
-        its membership; this server moves to the new conversation's own name: the one it held before, else a new
-        one. If no name can be taken the record follows the thread, as it did before names were kept."""
-        self._take_back = None
-        try:
-            meta = dict(self.session._meta, session_id=thread, about="")
+        its membership; this server moves to the new conversation's own name: the one it returns to, else a new
+        one. When no name can be taken just now the tool call is refused: answering it would read or send as the
+        first conversation. The next call tries again."""
+        was = self.session.name
+        meta = dict(self.session._meta, session_id=thread, about="")
+        for attempt in range(10):
             earlier = self.box.name_of("codex", thread)
-            self.session._take(earlier or self.box.free_name("codex", self.label), _moved=True, **meta)
-            self._auto_name = True
-            self.box.fold_conversation("codex", thread, into=self.session.name)
-        except Refused:
-            self.session.set_session_id(thread, host="codex")
+            name = earlier or self.box.free_name("codex", self.label)
+            if attempt == 9 and not earlier:               # every plain name went to someone else in between
+                name = "{}-{}".format(name[:39].strip("-"), uuid.uuid4().hex[:8])
+            try:
+                self.session._take(name, _moved=True, **meta)
+                break
+            except (Refused, OSError):
+                continue
+        else:
+            raise Refused("the mailbox could not take this conversation's own name just now (this server was "
+                          "serving another conversation under {}); nothing was read or sent. Call again.".format(was))
+        self._auto_name, self._folds = True, []
+        others = [n for n, _ in self.box.conversation("codex", thread) if n != self.session.name]
+        # Its first name may be held this instant (another process looking at it reads as held): keep trying.
+        self._take_back, self._take_back_tries = (thread, 0) if others else (None, 0)
+        self._notice = ("This server now serves another conversation than the one that held {}: here you are {}."
+                        .format(was, self.session.name))
+        self.box.fold_conversation("codex", thread, into=self.session.name)
 
     def _take_back_name(self) -> None:
-        """This Codex conversation ran here before under another name: hold that name again, with the mail sent to
-        it and to the stand-in name this server started under. Tried again on later calls while that name is held
-        (another process looking at it for a moment reads as held), a bounded number of times."""
+        """This Codex conversation ran here before under another name: hold its first name again, with the mail
+        sent to it and to the stand-in name this server started under. Tried again on later calls while that name
+        is held (another process looking at it for a moment reads as held); after TAKE_BACK_TRIES the next of its
+        names that nobody holds is taken, and if there is none the session is told its mail is split."""
         thread, stand_in, token = self._take_back, self.session.name, self.session._token
-        others = [name for name, _ in self.box.conversation("codex", thread) if name != stand_in]
+        others = [(name, live) for name, live in self.box.conversation("codex", thread) if name != stand_in]
         if not others:
             self._take_back = None
             return
-        earlier = self.box.name_of("codex", thread)
+        last = self._take_back_tries + 1 >= TAKE_BACK_TRIES
+        earlier = others[0][0] if not others[0][1] else (
+            next((name for name, live in others if not live), None) if last else None)
         try:
             if earlier is None:
                 raise Refused("held just now")
@@ -1440,9 +1521,13 @@ class Server:
             self._take_back_tries += 1
             if self._take_back_tries >= TAKE_BACK_TRIES:
                 self._take_back = None
+                self._notice = ("This conversation also ran here as {}, which is held by another process, so you "
+                                "stay {}. Mail sent to that name waits there.".format(others[0][0], stand_in))
             return
-        self._take_back, self._renamed_from = None, stand_in
-        self.box.fold(stand_in, into=earlier, token=token)
+        self._take_back = None
+        self._notice = ("This conversation ran here before as {0}, and holds that name again (this server started "
+                        "as {1}). You are {0}.".format(earlier, stand_in))
+        self._folds.append((stand_in, token))               # moved over at the end of this call, or a later one
         self.box.fold_conversation("codex", thread, into=earlier)
 
     def _refuse_what_native_messaging_reaches(self, to) -> None:
@@ -1480,12 +1565,12 @@ class Server:
             raise Refused("the mailbox could not join a name for this session; see `sessions`")
         args = args or {}
         self._note_conversation(meta)
-        answer = self._answer(tool, args)
-        if self._renamed_from:                               # said once, in the call during which it happened
-            answer = ("This conversation ran here before as {0}, and holds that name again (this server started as "
-                      "{1}). You are {0}.\n{2}".format(self.session.name, self._renamed_from, answer))
-            self._renamed_from = None
-        return answer
+        notice, self._notice = self._notice, ""              # said once, with this call's answer or its refusal
+        try:
+            answer = self._answer(tool, args)
+        except Refused as error:
+            raise Refused("{} {}".format(notice, error)) if notice else error
+        return "{}\n{}".format(notice, answer) if notice else answer
 
     def _answer(self, tool, args) -> str:
         if tool == "read":
@@ -1509,7 +1594,7 @@ class Server:
                     r["name"], " (you)" if mine else "",
                     "live" if r["live"] else "not live", r["host"] or "?",
                     ", " + r["project"] if r["project"] else "",
-                    ": " + r["about"] if r["about"] else "") +
+                    ", about: " + json.dumps(r["about"], ensure_ascii=False) if r["about"] else "") +
                     (" [{} unread]".format(r["unread"]) if r["unread"] else "") +
                     (" [its conversation now runs as {}]".format(r["renamed_to"])
                      if r["renamed_to"] and not r["live"] else "") +
@@ -1525,8 +1610,8 @@ class Server:
             return "\n".join(lines)
         if tool == "join":
             name = args.get("name") or self.session.name
-            self.session.rename(check_name(name), args.get("about"))
-            if name != self.session.name or args.get("name"):
+            self.session.rename(check_name(name), args.get("about"), chosen=bool(args.get("name")))
+            if args.get("name"):
                 self._auto_name, self._take_back = False, None      # a chosen name is never swapped for another
             return "You are now {}.".format(self.session.name)
         raise Refused("unknown tool {}".format(tool))
