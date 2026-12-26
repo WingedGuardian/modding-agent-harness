@@ -1195,7 +1195,8 @@ class WaitingForMail(StoreCase):
         self.box.mark_active("sid-00001")                                            # the turn that just ended
         os.utime(self.base / "active" / "sid-00001", (time.time() - 1, time.time() - 1))
         raw = json.dumps({"session_id": "sid-00001"}).encode()
-        self.assertEqual(self.wait(raw, max_seconds=3600)[0], mailbox.WAKE_EXIT)
+        ends = lambda seconds: mailbox.set_wake(False, self.base)                    # at the first look, or never
+        self.assertEqual(self.wait(raw, max_seconds=3600, sleep=ends)[0], mailbox.WAKE_EXIT)
 
     def test_the_hooks_mark_a_conversation_as_working_and_leave_no_store_behind(self):
         raw = json.dumps({"session_id": "conversation-1"}).encode()
