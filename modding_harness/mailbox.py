@@ -396,9 +396,11 @@ class Mailbox:
             return False
 
     # -- sessions
-    def conversation(self, host: str, session_id) -> list:
-        """[(name, live)] of every record of this conversation of HOST, the name it held first coming first (the
-        one senders have known longest), then by name."""
+    def _conversation(self, host: str, session_id) -> list:
+        """[(name, live, record)] of every record of this conversation of HOST, in the order it returns to them: a
+        name the session chose with `join` before any the server picked by itself, then the one held first (senders
+        have known it longest), then by name. Names it left (`left`: a rename, a stand-in) come last: they are
+        listed only until their mail has moved."""
         if not (isinstance(session_id, str) and session_id):
             return []
         rows, folder = [], self.base / "sessions"
@@ -407,10 +409,13 @@ class Mailbox:
             if (rec is not None and NAME_RE.match(path.stem) and rec.get("host") == host
                     and rec.get("session_id") == session_id):
                 since = rec.get("since_ns")
-                # A name the session chose with `join` comes before any the server picked by itself.
-                rows.append((rec.get("chosen") is not True, since if type(since) is int else 0, path.stem,
-                             self.live(path.stem)))
-        return [(name, live) for _, _, name, live in sorted(rows)]
+                rows.append(((rec.get("left") is True, rec.get("chosen") is not True,
+                              since if type(since) is int else 0, path.stem), self.live(path.stem), rec))
+        return [(key[-1], live, rec) for key, live, rec in sorted(rows, key=lambda row: row[0])]
+
+    def conversation(self, host: str, session_id) -> list:
+        """[(name, live)] of the names this conversation of HOST stands under, the one it returns to first."""
+        return [(name, live) for name, live, rec in self._conversation(host, session_id) if rec.get("left") is not True]
 
     def name_of(self, host: str, session_id):
         """The name a conversation of HOST returns to: its first one (conversation's order) when nobody holds it
@@ -443,31 +448,32 @@ class Mailbox:
                 return name
         return "{}-{}".format(stem[:39].strip("-"), uuid.uuid4().hex[:8])
 
-    def fold(self, name: str, into: str, token=None, stand_in=False) -> bool:
-        """NAME stood for the conversation that now holds INTO (a stand-in a Codex server started under, a second
-        name the conversation once ran under): move its unread mail to INTO and leave NAME's record saying where the
-        conversation went, so a sender who still has NAME is told. Mail sent to the membership TOKEN was this
-        conversation's and becomes INTO's own; anything else in that inbox keeps reading as an earlier session's.
-        False when NAME is held or a message could not be moved just now: what is left waits there, unread and
-        listed, and the caller tries again. Nothing is done to a NAME that is another membership's by now.
-        `stand_in`: NAME was only ever a server's first, automatic name for this conversation."""
+    def fold(self, name: str, into: str, token=None, keep=False) -> bool:
+        """NAME stood for the conversation that now holds INTO: move its unread mail to INTO and leave NAME's record
+        saying where the conversation went, so a sender who still has NAME is told. Mail sent to the membership TOKEN
+        was this conversation's and becomes INTO's own; anything else in that inbox keeps reading as an earlier
+        session's. `keep`: only the mail moves, and NAME goes on standing for the conversation.
+        False when NAME is held, a record cannot be read or a message could not be moved just now: what is left waits
+        there, unread and listed, and the caller tries again. Nothing is done to a NAME that is another membership's
+        by now."""
         try:
             with locking.exclusive(self._lock_path(name), wait=1.0):
-                rec = self.record(name)
-                if token is not None and (rec or {}).get("token") != token:
+                rec, target = self.record(name), (self.record(into) or {}).get("token")
+                if rec is None or not isinstance(target, str):
+                    return False                            # judged on a guess, own mail would read as a stranger's
+                if token is not None and rec.get("token") != token:
                     return True         # another session holds or held NAME since: its mail and record are its own
-                target = (self.record(into) or {}).get("token")
-                target = target if isinstance(target, str) else None
                 inbox, moved_all, moved = self.base / "inbox" / name, True, 0
                 for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else ():
-                    msg, copy = _read_json(path), self._dir("inbox", into) / path.name
-                    if msg is None:
-                        moved_all = False
-                        continue
-                    msg["to"] = into
-                    if token is not None and msg.get("for") == token:
-                        msg["for"] = target
+                    copy = self._dir("inbox", into) / path.name
                     try:
+                        msg = _parse(_read_bytes(path))
+                        if msg is None:                     # broken for good: set aside, as `read` does
+                            os.replace(path, self._dir("unreadable", name) / path.name)
+                            continue
+                        msg["to"] = into
+                        if token is not None and msg.get("for") == token:
+                            msg["for"] = target
                         _write_json(copy, msg)
                         try:
                             path.unlink()
@@ -477,13 +483,11 @@ class Mailbox:
                         moved += 1
                     except OSError:
                         moved_all = False
-                if rec is not None and (moved or moved_all):
-                    if moved:
-                        rec["used"] = True                  # somebody wrote to this name: it stays known
-                    if moved_all:
-                        rec.update(session_id=None, renamed_to=into, renamed_token=target)
-                        if stand_in:
-                            rec["stand_in"] = True
+                if moved:
+                    rec["used"] = True                      # somebody wrote to this name: it stays known
+                if moved_all and not keep:
+                    rec.update(session_id=None, renamed_to=into, renamed_token=target)
+                if moved or (moved_all and not keep):
                     _write_json(self.base / "sessions" / (name + ".json"), rec)
                 self._mark(name, live=False)
             self._mark(into)
@@ -491,15 +495,19 @@ class Mailbox:
         except (TimeoutError, OSError):
             return False
 
-    def fold_conversation(self, host: str, session_id, into: str, stand_in=None) -> bool:
+    def fold_conversation(self, host: str, session_id, into: str) -> bool:
         """Every other name this conversation left behind (a second window, a server that started while the old one
-        still held the name, the stand-in STAND_IN a Codex server started under) is folded into the one it holds
-        now. True when none is left to fold."""
-        done = True
-        for name, live in self.conversation(host, session_id):
+        still held the name, a stand-in) is folded into the one it holds now. A name it would return to BEFORE that
+        one gives only its mail: it stays the conversation's, or the first or chosen name would be lost to whichever
+        window happened to look. True when nothing is left to move."""
+        rows, done = self._conversation(host, session_id), True
+        names = [name for name, _, _ in rows]
+        if into not in names:
+            return False                                    # INTO's own record says otherwise, or cannot be read
+        for rank, (name, live, rec) in enumerate(rows):
             if name != into:
-                done = not live and self.fold(name, into, token=(self.record(name) or {}).get("token"),
-                                              stand_in=name == stand_in) and done
+                done = not live and self.fold(name, into, token=rec.get("token"),
+                                              keep=rank < names.index(into)) and done
         return done
 
     def adopt(self, name: str, session_id) -> None:
@@ -726,6 +734,8 @@ class Mailbox:
                     continue
             try:                                            # hold the name while deleting: a session joining now waits
                 with locking.exclusive(self._lock_path(name), wait=0):
+                    if self.unread(name) or abs(now - path.stat().st_mtime - age) > 0.001:
+                        continue                            # used or stopped since it was looked at above
                     path.unlink(missing_ok=True)            # the lock file stays: unlinking it would let two
                     removed += 1                            # processes lock two different files of one name
                     for suffix in (".json", ".turn"):       # its wake history goes too; lock files stay
@@ -797,8 +807,8 @@ class Mailbox:
         best, found = None, []
         for name in names:
             rec = self.record(name) or {}
-            if host and rec.get("host") != host:
-                continue
+            if (host and rec.get("host") != host) or rec.get("left") is True:
+                continue                                    # a name it left is held for an instant while mail moves
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else None
             proc = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
             if sid and session_id and sid == session_id:
@@ -1130,12 +1140,14 @@ class Session:
 
     def __init__(self, box: Mailbox, name: str):
         self.box, self.name, self._lock, self._meta, self._token = box, name, None, {}, None
+        self._written = {}      # this membership's record as last written here: what it is rebuilt from when the
+        #                         file cannot be read at that moment (a chosen name must not turn into a plain one)
 
-    def _take(self, name, _moved=False, _chosen=False, _leave=False, **meta) -> None:
+    def _take(self, name, _moved=False, _chosen=False, _stand_in=False, **meta) -> None:
         """Hold NAME. `_moved`: this server now serves ANOTHER conversation (Codex changed thread on it): the name it
         leaves stays that conversation's, untouched, and nothing of its membership comes along. `_chosen`: the
-        session picked NAME itself with `join`. `_leave`: the name it leaves is this conversation's stand-in, whose
-        record `fold` finishes once its mail has moved (cleared here, a failed move would orphan that mail)."""
+        session picked NAME itself with `join`. `_stand_in`: the name it leaves was only ever this server's first,
+        automatic one for the conversation."""
         check_name(name)
         stack = locking.exclusive(self.box._lock_path(name), wait=0.2)     # outlasts another process's probe
         try:
@@ -1169,18 +1181,22 @@ class Session:
             raise
         old, old_name = self._lock, self.name
         self._lock, self.name, self._meta, self._token = stack, name, dict(meta, about=about), token
+        self._written = dict(record)
         if old is not None:
             if old_name != name and _moved:
                 try:                                        # that conversation stopped here: retention counts from now
                     os.utime(self.box.base / "sessions" / (old_name + ".json"))
                 except OSError:
                     pass
-            if old_name != name and not _moved and not _leave:
-                # The name it leaves stops standing for this conversation (a return goes to the new name) and says
-                # where it went, for a sender who still has the old one. Written while its lock is still held.
+            if old_name != name and not _moved:
+                # The conversation never returns to the name it leaves (`left`), and the record says where it went,
+                # for a sender who still has the old one. The conversation id stays until `fold` has moved the mail:
+                # cleared here, mail whose move fails could never be found again. Written while its lock is held.
                 left = self.box.record(old_name)
                 if left is not None:
-                    left.update(session_id=None, renamed_to=name, renamed_token=token)
+                    left.update(left=True, renamed_to=name, renamed_token=token)
+                    if _stand_in:
+                        left["stand_in"] = True
                     try:
                         _write_json(self.box._dir("sessions") / (old_name + ".json"), left)
                     except OSError:
@@ -1193,7 +1209,7 @@ class Session:
                 except OSError:
                     pass
 
-    def rename(self, name, about=None, chosen=False, leave=False) -> None:
+    def rename(self, name, about=None, chosen=False, stand_in=False) -> None:
         meta = dict(self._meta)
         current = (self.box.record(self.name) or {}).get("session_id")     # a hook may have told the record (adopt)
         if isinstance(current, str) and current:
@@ -1203,18 +1219,16 @@ class Session:
         if name == self.name:
             self._take_same(meta, chosen)
             return
-        self._take(name, _chosen=chosen, _leave=leave, **meta)
+        self._take(name, _chosen=chosen, _stand_in=stand_in, **meta)
 
     def _take_same(self, meta, chosen=False) -> None:
         about = one_line(meta.get("about"), MAX_ABOUT)
-        rec = self.box.record(self.name) or {"host": str(meta.get("host") or ""), "project": str(meta.get("project")
-               or ""), "pid": os.getpid(), "host_process": meta.get("host_process"),
-               "session_id": meta.get("session_id")}
+        rec = self.box.record(self.name) or dict(self._written)
         rec.update(about=about, joined=_now(), token=self._token)    # the same membership: its mail stays its own
         if chosen:
             rec["chosen"] = True                                     # keeping a name on purpose is choosing it
         _write_json(self.box._dir("sessions") / (self.name + ".json"), rec)
-        self._meta = dict(meta, about=about)
+        self._meta, self._written = dict(meta, about=about), dict(rec)
 
     def set_session_id(self, session_id, host=None) -> None:
         """The host's id for this conversation, learned after joining (Codex names it in each tool call), and the
@@ -1222,13 +1236,10 @@ class Session:
         meta = dict(self._meta, session_id=session_id)
         if host:
             meta["host"] = host
-        rec = self.box.record(self.name) or {"project": str(meta.get("project") or ""),
-                                             "about": one_line(meta.get("about"), MAX_ABOUT), "joined": _now(),
-                                             "pid": os.getpid(), "host_process": meta.get("host_process"),
-                                             "token": self._token}
+        rec = self.box.record(self.name) or dict(self._written)
         rec.update(session_id=session_id, host=str(meta.get("host") or ""))
         _write_json(self.box._dir("sessions") / (self.name + ".json"), rec)
-        self._meta = meta
+        self._meta, self._written = meta, dict(rec)
 
     def send(self, to, text) -> str:
         answer = self.box.deliver(self.name, to, text)
@@ -1325,9 +1336,9 @@ class Server:
         self._state = threading.Lock()              # the waker thread and the tool calls both change the above
         # `_take_back`: the Codex thread whose earlier name is still to be taken back.
         self._take_back, self._take_back_tries = None, 0
-        # Said once, at the front of a tool answer: what happened to this session's name. `_gather`: the stand-in
-        # (or True) while names this conversation left behind still hold mail to be moved over.
-        self._notice, self._gather = "", None
+        # Said once, at the front of a tool answer: what happened to this session's name. `_gather`: names this
+        # conversation left behind may still hold mail to be moved over.
+        self._notice, self._gather = "", False
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1489,7 +1500,7 @@ class Server:
                 try:
                     self.session.set_session_id(thread or known, host="codex")
                     if thread:
-                        self._take_back, self._take_back_tries = thread, 0
+                        self._take_back, self._take_back_tries, self._gather = thread, 0, True
                     self.host = "codex"                      # only once its record says so
                 except (OSError, ValueError):                # the tool call still answers; the next one tries again
                     pass
@@ -1501,11 +1512,13 @@ class Server:
     def _gather_names(self) -> None:
         """Move over the mail of names this conversation left behind, until none is left to move."""
         if self._gather:
-            sid = self.session._meta.get("session_id")
-            host = self.host if self.host in ("claude", "codex") else str(self.session._meta.get("host") or "")
-            stand_in = self._gather if isinstance(self._gather, str) else None
-            if self.box.fold_conversation(host, sid, into=self.session.name, stand_in=stand_in):
-                self._gather = None
+            # The conversation the name stands for NOW: after /clear a hook has told the record (adopt), and gathering
+            # for the one before would hand its mail and names to the new one.
+            rec = self.box.record(self.session.name) or {}
+            if rec.get("token") != self.session._token:
+                return                                      # not readable just now: the next call looks again
+            sid, host = rec.get("session_id"), str(rec.get("host") or "")
+            self._gather = bool(sid) and not self.box.fold_conversation(host, sid, into=self.session.name)
 
     def _say(self, text) -> None:
         self._notice = "{} {}".format(self._notice, text).strip()    # a second change in one call adds to the first
@@ -1531,9 +1544,8 @@ class Server:
             raise Refused("the mailbox could not take this conversation's own name just now (this server was "
                           "serving another conversation under {}); nothing was read or sent. Call again.".format(was))
         # A name of this conversation that ranks before the one just taken may be held this instant (another
-        # process looking at it reads as held): keep trying for it. Later names are only gathered.
-        self._take_back, self._take_back_tries = (thread, 0) if self._names_before(thread) else (None, 0)
-        self._gather = True
+        # process looking at it reads as held): _take_back_name keeps trying for it. Later names are only gathered.
+        self._take_back, self._take_back_tries, self._gather = thread, 0, True
         self._say("This server now serves another conversation than the one that held {}: here you are {}."
                   .format(was, self.session.name))
 
@@ -1541,7 +1553,7 @@ class Server:
         """[(name, live)] of this conversation's names that it would return to before the one held now."""
         rows = self.box.conversation("codex", thread)
         names = [name for name, _ in rows]
-        return rows[:names.index(self.session.name)] if self.session.name in names else rows
+        return rows[:names.index(self.session.name)] if self.session.name in names else []
 
     def _take_back_name(self) -> None:
         """This Codex conversation has a name it returns to before the one this server holds (it started under a
@@ -1550,8 +1562,11 @@ class Server:
         after TAKE_BACK_TRIES the next such name that nobody holds is taken, and if there is none the session is
         told its mail is split. Never moves to a name that ranks after the one it holds."""
         thread, stand_in = self._take_back, self.session.name
+        held = self.box.record(stand_in)
+        if held is None:
+            return                      # whether it was chosen cannot be read just now: the next call looks again
         before = self._names_before(thread)
-        if not before or (self.box.record(stand_in) or {}).get("chosen") is True:
+        if not before or held.get("chosen") is True:
             self._take_back = None      # nothing ranks before it, or the session chose this name: it is never swapped
             return
         last = self._take_back_tries + 1 >= TAKE_BACK_TRIES
@@ -1560,7 +1575,7 @@ class Server:
         try:
             if earlier is None:
                 raise Refused("held just now")
-            self.session.rename(earlier, leave=True)
+            self.session.rename(earlier, stand_in=True)
         except (Refused, OSError):
             self._take_back_tries += 1
             if self._take_back_tries >= TAKE_BACK_TRIES:
@@ -1568,7 +1583,7 @@ class Server:
                 self._say("This conversation also ran here as {}, which is held by another process, so you stay {}. "
                           "Mail sent to that name waits there.".format(before[0][0], stand_in))
             return
-        self._take_back, self._gather = None, stand_in
+        self._take_back, self._gather = None, True
         self._say("This conversation ran here before as {0}, and holds that name again (this server started as "
                   "{1}). You are {0}.".format(earlier, stand_in))
 
@@ -1660,9 +1675,13 @@ class Server:
             left = ""
             if old != self.session.name:
                 # Its unread mail comes along: no session is given the old name any more, so nobody would read it.
-                if not self.box.fold(old, into=self.session.name, token=token) and self.box.unread(old):
-                    left = (" {} unread message(s) could not be moved from {} just now; they stay listed there, and "
-                            "`join` that name again to read them.".format(self.box.unread(old), old))
+                if not self.box.fold(old, into=self.session.name, token=token):
+                    known = bool((self.box.record(old) or {}).get("session_id"))
+                    self._gather = self._gather or known
+                    if self.box.unread(old):
+                        left = " {} unread message(s) could not be moved from {} just now; {}.".format(
+                            self.box.unread(old), old, "your next mailbox calls try again" if known else
+                            "they stay listed there, and `join` that name again to read them")
             return "You are now {}.{}".format(self.session.name, left)
         raise Refused("unknown tool {}".format(tool))
 

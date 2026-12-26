@@ -390,9 +390,11 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     old server still holds it, and takes its next free name after that. A Codex conversation does the same at its
     first mailbox tool call, which is when its server learns the thread: until then it runs under a stand-in name,
     it keeps trying over its next calls while its name is held, and the call in which its name changes says so.
-  - **Several names.** A stand-in, and any other name the conversation ran under (a second window), hands its
-    unread mail to the name the conversation holds now; its record then says where the conversation went. A
-    message that could not be moved stays where it was, listed, and is tried again.
+  - **Several names.** A stand-in, and any later name the conversation ran under (a second window), hands its
+    unread mail to the name the conversation holds now; its record then says where the conversation went. A second
+    window that is still open when the first one closes takes over the first name's mail but not the name: the
+    conversation returns to that one. A message that could not be moved stays where it was, listed, and is tried
+    again.
   - **Renaming.** A session that renames itself with `join` returns to the new name and brings its unread mail
     along (the answer says so if a message could not be moved); the old name's record points to the new one for as
     long as that membership holds it. A name a session chose, also by calling `join` with the name it already has,

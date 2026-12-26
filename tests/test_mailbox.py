@@ -1591,8 +1591,9 @@ class NamesAreIdentities(StoreCase):
         the name it left."""
         session = self.join("claude-skyrim", session_id="conversation-a")
         session.rename("claude-other")
-        self.assertIsNone(self.box.record("claude-skyrim")["session_id"])
         self.assertEqual(self.box.conversation("claude", "conversation-a"), [("claude-other", True)])
+        session.close()
+        self.assertEqual(self.box.name_of("claude", "conversation-a"), "claude-other")
 
     def test_the_forwarding_line_follows_later_renames_and_never_points_at_a_stranger(self):
         renamed = self.server(sid="conversation-a")
@@ -2019,6 +2020,114 @@ class NamesAreIdentities(StoreCase):
         (self.base / "README.txt").write_text("an older copy's rules", encoding="utf-8")
         self.join("claude-skyrim")
         self.assertEqual((self.base / "README.txt").read_text(encoding="utf-8"), mailbox.README)
+
+    def test_a_window_never_loses_the_conversation_the_name_it_returns_to(self):
+        """A second window gathers the first one's mail when it closes, and leaves it its name and `about`."""
+        first = self.server(sid="conversation-a")
+        first.call("join", {"name": "claude-gateway", "about": "the gateway work"})
+        second = self.server(sid="conversation-a")
+        self.join("codex-x", host="codex").send("claude-gateway", "sent to the first window")
+        first.close()
+        mail = second.call("read", {})
+        self.assertIn("sent to the first window", mail)
+        self.assertNotIn("EARLIER session", mail)
+        second.close()
+        self.assertEqual(self.server(sid="conversation-a").session.name, "claude-gateway")
+        self.assertEqual(self.box.record("claude-gateway")["about"], "the gateway work")
+
+    def test_a_first_name_that_frees_up_after_the_take_back_gave_up_is_kept_too(self):
+        first = self.server("codex-mcp-client")
+        first.call("sessions", {}, {"threadId": self.THREAD})
+        back = self.server("codex-mcp-client")
+        with mock.patch.object(mailbox, "TAKE_BACK_TRIES", 1):
+            back.call("sessions", {}, {"threadId": self.THREAD})
+        first.close()
+        back.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(back.session.name, "codex-skyrim-2")
+        self.assertEqual(self.box.record("codex-skyrim")["session_id"], self.THREAD)
+
+    def test_after_clear_the_new_conversation_never_gathers_the_old_ones_name_or_mail(self):
+        first = self.server(sid="conversation-a")
+        second = self.server(sid="conversation-a")
+        self.join("codex-x", host="codex").send(first.session.name, "for conversation a")
+        self.box.adopt(second.session.name, "conversation-b")                        # /clear in the second window
+        first.close()
+        self.assertIn("No unread", second.call("read", {}))
+        self.assertEqual(self.box.unread(first.session.name), 1)
+        self.assertEqual(self.box.record(first.session.name)["session_id"], "conversation-a")
+
+    def test_mail_a_rename_could_not_move_follows_on_a_later_call(self):
+        session = self.server(sid="conversation-a")
+        self.join("codex-x", host="codex").send("claude-skyrim", "stuck for a moment")
+        with mock.patch.object(self.box, "fold", return_value=False):
+            answer = session.call("join", {"name": "claude-gateway"})
+        self.assertIn("your next mailbox calls try again", answer)
+        mail = session.call("read", {})
+        self.assertIn("stuck for a moment", mail)
+        self.assertNotIn("EARLIER session", mail)
+
+    def test_a_codex_session_that_chose_a_name_still_gathers_its_other_names_mail(self):
+        window = self.server("codex-mcp-client")
+        window.call("sessions", {}, {"threadId": self.THREAD})
+        server = self.server("codex-mcp-client")
+        server.call("join", {"name": "codex-souls"}, {"threadId": self.THREAD})
+        self.join("claude-x").send("codex-skyrim", "to the other window")
+        window.close()
+        self.assertIn("to the other window", server.call("read", {}, {"threadId": self.THREAD}))
+
+    def test_a_fold_that_cannot_read_a_record_moves_nothing_and_is_tried_again(self):
+        first = self.join("claude-zz", session_id="conversation-a")
+        second = self.join("claude-aa", session_id="conversation-a")
+        self.join("codex-x", host="codex").send("claude-aa", "hello")
+        token = second._token
+        second.close()
+        record = self.box.record
+        for unreadable in ("claude-aa", "claude-zz"):
+            with mock.patch.object(self.box, "record", lambda n: None if n == unreadable else record(n)):
+                self.assertFalse(self.box.fold("claude-aa", into="claude-zz", token=token), unreadable)
+            self.assertEqual((self.box.unread("claude-aa"), self.box.unread("claude-zz")), (1, 0))
+        self.assertTrue(self.box.fold("claude-aa", into="claude-zz", token=token))
+        self.assertNotIn("EARLIER session", first.read())
+
+    def test_a_broken_message_file_does_not_keep_a_name_from_being_folded(self):
+        self.join("claude-zz", session_id="conversation-a")
+        second = self.join("claude-aa", session_id="conversation-a")
+        self.join("codex-x", host="codex").send("claude-aa", "fine")
+        (self.base / "inbox" / "claude-aa" / "0-broken.json").write_text("{half", encoding="utf-8")
+        token = second._token
+        second.close()
+        self.assertTrue(self.box.fold("claude-aa", into="claude-zz", token=token))
+        self.assertEqual((self.box.unread("claude-aa"), self.box.unread("claude-zz")), (0, 1))
+        self.assertTrue((self.base / "unreadable" / "claude-aa" / "0-broken.json").exists())
+
+    def test_a_chosen_name_whose_record_cannot_be_read_just_now_is_not_swapped(self):
+        first = self.server("codex-mcp-client")
+        first.call("join", {"name": "codex-first-choice"}, {"threadId": self.THREAD})
+        first.close()
+        server = self.server("codex-mcp-client")
+        server.call("join", {"name": "codex-souls"}, {})
+        record = self.box.record
+        with mock.patch.object(self.box, "record", lambda n: None if n == "codex-souls" else record(n)):
+            server.call("sessions", {}, {"threadId": self.THREAD})
+        server.call("sessions", {}, {"threadId": self.THREAD})
+        self.assertEqual(server.session.name, "codex-souls")
+
+    def test_a_record_that_stopped_while_prune_was_looking_is_kept(self):
+        self.join("claude-skyrim").close()
+        path = self.base / "sessions" / "claude-skyrim.json"
+        old = time.time() - 5 * 86400
+        os.utime(path, (old, old))
+        read = mailbox._read_json
+
+        def stops_meanwhile(which):
+            rec = read(which)
+            if which == path:
+                os.utime(path)
+            return rec
+
+        with mock.patch.object(mailbox, "_read_json", stops_meanwhile):
+            self.box.prune()
+        self.assertTrue(path.exists())
 
     def test_a_stand_in_nobody_wrote_to_is_neither_listed_nor_kept_for_a_month(self):
         """Every Codex start leaves one; only a stand-in somebody wrote to is a name a sender may hold."""
