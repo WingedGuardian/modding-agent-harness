@@ -20,7 +20,7 @@ Store (per user, outside every install; MODDING_HARNESS_MAILBOX_DIR overrides it
         wake/<name>.json        the unread mail that session was already woken for, and when (the caps);
                                 .lock guards it, .waiter is held by the one process waiting to wake it,
                                 .turn names the newest turn's waiter; wake/OFF turns waking off for everyone
-        active/<session id>     touched when that conversation starts a turn (Claude Code) or calls a tool (Codex)
+        active/<session id>     touched when a hook looks for that conversation's mail (a prompt, a tool call)
 Everything here is disposable by declaration at creation (README.txt in the folder says so): read messages are
 deleted after READ_KEEP_DAYS, and a stopped session's record with no unread mail RECORD_KEEP_DAYS after it last
 joined or stopped (BARE_KEEP_DAYS for one nobody can have meant: see prune). Unread mail is kept.
@@ -78,12 +78,14 @@ WAKE_WINDOW_S = 600
 WAKE_DAY_CAP = 20                  # and per 24 hours: two agents answering each other cannot go on all day
 WAKE_GRACE_S = 10                  # mail this young is left alone: a session that is working reads it by itself
 WAKE_POLL_S = 2.0
-# A wake cannot be taken back once the host has it, and a host shows it only after the turn that is running. A session
-# that read the mail in that turn is then woken for nothing (measured 2026-12-26: reads 0.2 s to 3 min after the wake
-# was handed over). So a session that is working is left alone, for a bounded time: its next turn shows the mail.
-CODEX_QUIET_S = 60                 # a Codex conversation is working until this long after its last tool call ...
-CODEX_HOLD_MAX_S = 900             # ... but calls that never read the mail do not hold a wake back for longer
+# A wake cannot be taken back once the host has it. Codex shows it only after the turn that is running, which has often
+# read the mail by then (measured 2026-12-26: 0.2 s to 3 min after the wake was handed over), so a Codex conversation
+# that is working is left alone, for a bounded time. Claude Code shows it within the running turn (measured,
+# 2.1.358), so there only mail the turn's own prompt already announced is held back.
+CODEX_QUIET_S = 60                 # a Codex conversation is working until this long after its last sign of work ...
+CODEX_HOLD_MAX_S = 900             # ... but work that never reads the mail does not hold a wake back for longer
 CLAUDE_TURN_MAX_S = 1800           # a Claude Code turn replaces the waiter when it ends; an interrupted one does not
+CLOCK_SLACK_S = 5                  # a mark further in the future than this is no mark: the clock was set back
 WAIT_MAX_S = 6 * 3600              # one waiter's life, counted from its own turn end; the hook timeout must be longer
 WAKE_EXIT = 10                     # `wait` exits with this to say "wake". Never 2: Python itself exits 2 when it
 #                                    cannot open the script or parse its arguments, and a hook that passed that
@@ -375,7 +377,6 @@ class Mailbox:
 
     def _ensure(self) -> None:
         self._dir()
-        self._dir("active")           # there for a shell hook, which only writes into it (a mkdir costs a fork)
         readme = self.base / "README.txt"
         try:
             if readme.read_text(encoding="utf-8") == README:
@@ -772,22 +773,20 @@ class Mailbox:
         except OSError:
             pass
 
-    def active_at(self, session_id):
+    def active_at(self, session_id, now=None):
         """When a hook last said this conversation was in a turn (seconds since the epoch), else None."""
         try:
-            return (self.base / "active" / session_id).stat().st_mtime \
-                if isinstance(session_id, str) and _THREAD_RE.match(session_id) else None
+            if not (isinstance(session_id, str) and _THREAD_RE.match(session_id)):
+                return None
+            at = (self.base / "active" / session_id).stat().st_mtime
+            return at if at <= (time.time() if now is None else now) + CLOCK_SLACK_S else None
         except OSError:
             return None
 
-    def oldest_unread_age(self, name, now) -> float:
-        ages = [0.0]
-        for path in (self.base / "inbox" / name).glob("*.json"):
-            try:
-                ages.append(now - path.stat().st_mtime)
-            except OSError:
-                pass
-        return max(ages)
+    def due_since(self, name, now, environ, token):
+        """[when it was sent] of the mail this session should be woken for now, oldest first."""
+        return sorted(_sent_at(self.base / "inbox" / name / (stem + ".json"))
+                      for stem in self.wake_due(name, now=now, environ=environ, token=token))
 
     # -- the per-prompt notice
     def notice(self, ancestors, session_id=None) -> str:
@@ -994,6 +993,14 @@ class Mailbox:
         return WAKE_LINE.format(name=name) if reserved else ""
 
 
+def _sent_at(path) -> float:
+    """When a message was sent: its file name says so, and keeps saying so when the file is moved (`fold`)."""
+    try:
+        return int(path.name[:20]) / 1e9
+    except ValueError:
+        return 0.0
+
+
 def wake_switch(environ=None, base=None) -> str:
     """"on", "off", or "unknown" when the switch file cannot be looked at just now. Off: MODDING_HARNESS_MAILBOX_WAKE
     says so in this process, or <store>/wake/OFF exists. The file is the switch that reaches everything at once: a
@@ -1133,8 +1140,14 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
                     if record is not None and record.get("token") != token:
                         break                               # another session holds the name now
                 if mail:
-                    turn_at = box.active_at(sid)            # a turn that began since: its own waiter takes over
-                    mail = turn_at is None or turn_at <= started or time.time() - turn_at >= CLAUDE_TURN_MAX_S
+                    # A turn that began since: its prompt announced the mail that was there, and its end starts a
+                    # waiter of its own. Later mail reaches the model within the turn, so it is not held back. Nor is
+                    # anything on this waiter's last look: nobody may come after it.
+                    now, turn_at = time.time(), box.active_at(sid)
+                    if turn_at is not None and started < turn_at and now - turn_at < CLAUDE_TURN_MAX_S \
+                            and clock() + poll < deadline:
+                        due = box.due_since(name, now, environ, token)
+                        mail = bool(due) and due[-1] > turn_at
                 if mail:
                     line = box.claim_wake(name, environ=environ, token=token)
                     if line:
@@ -1163,6 +1176,19 @@ def codex_program(host):
         if not os.path.isfile(path):
             return None
     return path if path and os.path.basename(path).lower() in ("codex", "codex.exe") else None
+
+
+def codex_log(thread: str):
+    """The session log Codex appends to while this conversation works, else None. Only its SIZE is ever looked at:
+    the file's time can lag by over an hour while Codex holds it open (measured 2026-12-26). The folder is the day
+    the conversation began, which its id (a UUIDv7) carries."""
+    try:
+        began = time.localtime(int(thread.replace("-", "")[:12], 16) / 1000)
+        folder = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions" / time.strftime(
+            "%Y/%m/%d", began)
+        return next(iter(folder.glob("rollout-*{}.jsonl".format(thread))), None)
+    except (OSError, ValueError, OverflowError, RuntimeError):
+        return None
 
 
 def codex_queue(thread: str, line: str, program, run=None) -> str:
@@ -1377,6 +1403,9 @@ class Server:
         self.box, self.label, self.project, self.session = box, label, project, None
         self.host, self.waker = "", None
         self._program, self._retry_after, self._last_call = None, 0.0, None
+        # Signs of work: the last tool call of ANY turn (`_last_call` leaves out those of a woken one), and the log
+        # Codex writes: (thread, its file, its size at the last look), looked for again after `_log_after`.
+        self._worked, self._log, self._log_after = None, (None, None, None), 0.0
         self._woke_at, self._answered = None, True
         # Codex turns: every turn id seen (newest last), the ones a wake started, the ones already seen when the
         # newest wake was queued, and how many queued wakes have not shown their turn yet.
@@ -1438,24 +1467,31 @@ class Server:
         command could not even start. One that Codex refused (non-zero exit) stays counted, with no turn expected.
         One that did not finish in time may have been delivered: it stays counted and its turn is expected.
         Nothing is tried while the conversation is unknown (no tool call yet), it has been silent for
-        CODEX_WAKE_ACTIVE_S, an earlier wake is still unanswered, a failure is recent, or the conversation is working
-        (a tool call in the last CODEX_QUIET_S) and its mail has waited less than CODEX_HOLD_MAX_S."""
+        CODEX_WAKE_ACTIVE_S when the mail came, an earlier wake is still unanswered, a failure is recent, or the
+        conversation is working (a tool call, a hook's mark or a growing session log in the last CODEX_QUIET_S) and
+        its mail has waited less than CODEX_HOLD_MAX_S."""
         session = self.session
         thread = session._meta.get("session_id") if session is not None else None
         seen = (thread, session.name, session._token) if session is not None else None
+        at = clock()
+        if thread:
+            self._watch_log(thread, at)                     # at every look, so that growth is seen when mail comes
         if not thread or not (self.box.base / "pending" / session.name).exists():
             return False
-        at = clock()
         with self._state:
-            if self._last_call is None or at - self._last_call > CODEX_WAKE_ACTIVE_S or at < self._retry_after:
+            if self._last_call is None or at < self._retry_after:
                 return False
+            worked, idle = self._worked, at - self._last_call
             if not self._answered and at - self._woke_at < CODEX_RETRY_S:
                 return False                                # one wake at a time: the woken turn reads all the mail
-            quiet = at - self._last_call
         stamp = time.time() if now is None else now
-        worked = self.box.active_at(thread)
-        quiet = quiet if worked is None else min(quiet, max(0.0, stamp - worked))
-        if quiet < CODEX_QUIET_S and self.box.oldest_unread_age(seen[1], stamp) < CODEX_HOLD_MAX_S:
+        due = self.box.due_since(seen[1], stamp, None, seen[2])
+        if not due or idle - max(0.0, stamp - due[0]) > CODEX_WAKE_ACTIVE_S:
+            return False                                    # nobody was using it when the mail came
+        marked = self.box.active_at(thread, now=stamp)
+        quiet = min(CODEX_QUIET_S if worked is None else at - worked,
+                    CODEX_QUIET_S if marked is None else max(0.0, stamp - marked))
+        if quiet < CODEX_QUIET_S and stamp - due[0] < CODEX_HOLD_MAX_S:
             return False                                    # in a turn: it reads the mail there, or is woken after it
         if program is False:
             if self._program is None:
@@ -1490,6 +1526,19 @@ class Server:
             self.box.release_wake(seen[1], reserved)
             self._program = None                            # moved or updated away: look it up again next time
         return False
+
+    def _watch_log(self, thread, at) -> None:
+        known, path, size = self._log
+        if known != thread or (path is None and at >= self._log_after):
+            path, size, self._log_after = codex_log(thread), None, at + CODEX_QUIET_S
+        try:
+            grown = path.stat().st_size if path is not None else None
+        except OSError:
+            path = grown = None                             # moved or removed: looked for again later
+        if size is not None and grown is not None and grown != size:
+            with self._state:
+                self._worked = at
+        self._log = (thread, path, grown)
 
     def close(self) -> None:
         if self.waker is not None:
@@ -1536,6 +1585,7 @@ class Server:
         at = clock()
         turn_id = turn.get("turn_id") if turn else None
         with self._state:
+            self._worked = at
             if not self._is_woken_turn(turn_id, at):
                 self._last_call = at
             named = isinstance(turn_id, str) and bool(turn_id)
