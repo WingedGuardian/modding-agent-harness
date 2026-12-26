@@ -370,6 +370,13 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     asked, and it is not a lock, since the switch is a file. After `wake on`, Codex servers wake again at their next
     look and a Claude Code session gets its waiter back at its next turn end. A wake Codex already queued is not
     taken back.
+  - A session that is working is not woken: a host shows a wake only after the running turn, which has usually read
+    the mail by then, and a wake cannot be taken back. The hooks touch `active/<session id>` when a Claude Code
+    turn begins and at every Codex tool call. A Claude Code turn holds the waiter from the turn before (its own
+    turn end starts a new one; an interrupted turn holds it for at most 30 minutes). A Codex conversation is left
+    alone until 60 seconds after its last tool call, but mail that has waited 15 minutes wakes it all the same. A
+    wake can still come up empty, for example when a Codex turn thinks for over a minute without a tool call; the
+    line says to end that turn without a report.
   - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
     hours after its last turn; a Claude Code session renamed with `join`, until its next turn end; a Codex
     conversation that changes thread on the same server before its next mailbox tool call; a Codex mailbox server

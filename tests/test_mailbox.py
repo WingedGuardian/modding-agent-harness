@@ -1140,6 +1140,52 @@ class WaitingForMail(StoreCase):
             code, _ = self.wait(max_seconds=5)
         self.assertEqual(code, mailbox.WAKE_EXIT)
 
+    def during_a_turn(self, turn_age):
+        """The waiter of the turn before is still running when a new turn begins and mail arrives in it."""
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            if len(naps) == 1:
+                self.box.mark_active("sid-00001")
+                when = time.time() + 5 - turn_age                                    # after this waiter started
+                os.utime(self.base / "active" / "sid-00001", (when, when))
+                self.alice.send("claude-skyrim", "arrives mid-turn")
+            if len(naps) == 5:
+                mailbox.set_wake(False, self.base)                                   # ends the wait
+
+        self.me.set_session_id("sid-00001")
+        raw = json.dumps({"session_id": "sid-00001"}).encode()
+        return self.wait(raw, max_seconds=3600, sleep=sleep), len(naps)
+
+    def test_a_waiter_from_the_turn_before_does_not_wake_for_mail_the_running_turn_can_read(self):
+        self.assertEqual(self.during_a_turn(turn_age=0), ((0, ""), 5))
+
+    def test_a_turn_that_was_interrupted_does_not_silence_its_session_for_good(self):
+        """No turn end, so no new waiter: the old one takes over again after a while."""
+        with mock.patch.object(mailbox, "CLAUDE_TURN_MAX_S", -10):
+            self.assertEqual(self.during_a_turn(turn_age=0)[0][0], mailbox.WAKE_EXIT)
+
+    def test_mail_after_the_turn_wakes_the_session_through_the_next_waiter(self):
+        self.me.set_session_id("sid-00001")
+        self.box.mark_active("sid-00001")                                            # the turn that just ended
+        os.utime(self.base / "active" / "sid-00001", (time.time() - 1, time.time() - 1))
+        self.alice.send("claude-skyrim", "arrives when idle")
+        self.assertIsNotNone(self.box.active_at("sid-00001"))
+        raw = json.dumps({"session_id": "sid-00001"}).encode()
+        self.assertEqual(self.wait(raw, max_seconds=5)[0], mailbox.WAKE_EXIT)
+
+    def test_the_hooks_mark_a_conversation_as_working_and_leave_no_store_behind(self):
+        raw = json.dumps({"session_id": "conversation-1"}).encode()
+        mailbox.notice_from_hook(raw, box=self.box)
+        self.assertAlmostEqual(self.box.active_at("conversation-1"), time.time(), delta=5)
+        self.assertIsNone(self.box.active_at("../sessions/claude-skyrim.json"))
+        empty = mailbox.Mailbox(self.base.parent / "never-used")
+        mailbox.notice_from_hook(raw, box=empty)
+        self.assertFalse(empty.base.exists())
+        self.box.prune(now=time.time() + 3 * 86400)
+        self.assertIsNone(self.box.active_at("conversation-1"))
+
     def test_the_off_switch_ends_it_before_it_looks(self):
         self.alice.send("claude-skyrim", "x")
         self.assertEqual(self.wait(max_seconds=5, environ={mailbox.WAKE_ENV: "off"}), (0, ""))
@@ -2413,7 +2459,7 @@ class _Done:
 class CodexWake(StoreCase):
     def setUp(self):
         super().setUp()
-        for target, name, value in ((mailbox, "WAKE_GRACE_S", 0),):
+        for target, name, value in ((mailbox, "WAKE_GRACE_S", 0), (mailbox, "CODEX_QUIET_S", 0)):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -2446,6 +2492,43 @@ class CodexWake(StoreCase):
     def times(self):
         state = self.base / "wake" / (self.name + ".json")
         return json.loads(state.read_text(encoding="utf-8"))["times"] if state.exists() else []
+
+    def test_a_conversation_that_is_working_is_woken_only_once_it_has_been_quiet(self):
+        """Codex shows a queued wake after the running turn, which has usually read the mail by then."""
+        thread = "thread-1"
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            self.tool_call(thread)
+            self.alice.send(self.name, "hello")
+            self.assertFalse(self.wake())                                            # a mailbox call just now
+            self.now += 61
+            self.box.mark_active(thread)                                             # another tool, seen by the hook
+            self.assertFalse(self.wake())
+            self.assertEqual((self.queued, self.times()), ([], []))                  # and no wake was used up
+            old = time.time() - 61
+            os.utime(self.base / "active" / thread, (old, old))
+            self.assertTrue(self.wake())
+
+    def test_mail_read_while_the_conversation_worked_wakes_nobody_and_later_mail_still_does(self):
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            self.tool_call()
+            self.alice.send(self.name, "read at once")
+            self.assertFalse(self.wake())
+            self.server.session.read()
+            self.now += 61
+            self.assertFalse(self.wake())
+            self.alice.send(self.name, "a new one")
+            self.assertTrue(self.wake())
+
+    def test_calls_that_never_read_the_mail_hold_a_wake_back_only_so_long(self):
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            self.tool_call()
+            self.alice.send(self.name, "hello")
+            self.assertFalse(self.wake())
+            waiting = next((self.base / "inbox" / self.name).glob("*.json"))
+            old = time.time() - mailbox.CODEX_HOLD_MAX_S - 1
+            os.utime(waiting, (old, old))
+            self.tool_call()                                                         # `sessions`, again and again
+            self.assertTrue(self.wake())
 
     def test_mail_for_a_named_conversation_is_queued_to_it_once(self):
         self.tool_call()
