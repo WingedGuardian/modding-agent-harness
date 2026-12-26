@@ -393,9 +393,10 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - **Several names.** A stand-in, and any other name the conversation ran under (a second window), hands its
     unread mail to the name the conversation holds now; its record then says where the conversation went. A
     message that could not be moved stays where it was, listed, and is tried again.
-  - **Renaming.** A session that renames itself with `join` returns to the new name; the old name's record points
-    to it for as long as that membership holds the new name. A name a session chose is not swapped for an
-    automatic one.
+  - **Renaming.** A session that renames itself with `join` returns to the new name and brings its unread mail
+    along (the answer says so if a message could not be moved); the old name's record points to the new one for as
+    long as that membership holds it. A name a session chose, also by calling `join` with the name it already has,
+    is not swapped for another.
   - **One Codex server, another conversation.** When Codex changes thread on a running server, the server moves to
     the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
     with its mail. If no name can be taken at that moment the tool call is refused and nothing is read or sent;
@@ -403,7 +404,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - **`/clear`** keeps the server and the name, and starts a new conversation id. Claude Code's turn-end hook tells
     the record, so the conversation `/clear` started is the one that returns to the name. Where that hook does not
     run (waking off, an older Claude Code), the name returns to the conversation from before `/clear`. A
-    conversation switched to in place that already has a name of its own does not take the running one.
+    conversation switched to in place that already has a name of its own does not take over the running one's
+    record, but until the server restarts it is served under that running name: it reads its mail and sends as it.
   - **Sending to a name that is not running** is answered with that fact, the name its conversation runs under now
     if it moved and is running, and the sessions of that host running in the same folder with their `about` lines.
     The mail is kept for the conversation that returns to that name. A different session that takes the name with
@@ -414,8 +416,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     shown unmarked.
 - **Records lapse.** A stopped session's record is deleted 30 days after it last joined or stopped (a process that
   was killed counts from its last join). That is 2 days for a session nobody can have meant: no `about` line, no
-  mail sent or read, no forwarding name. A record with unread mail is never deleted. `sessions` leaves stopped
-  sessions with no `about` line, no unread mail and no forwarding name out of its list and says how many. Past
+  mail sent or read, no forwarding name; a Codex stand-in name nobody wrote to counts as one. A record with unread
+  mail is never deleted. `sessions` leaves stopped sessions with no `about` line, no unread mail and no forwarding
+  name out of its list, stand-ins included, and says how many. Past
   999 numbered names a session gets a name with a random ending.
 - **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`
   (`$XDG_DATA_HOME` or `~/.local/share` elsewhere; `MODDING_HARNESS_MAILBOX_DIR` overrides it). One file per
