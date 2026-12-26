@@ -813,7 +813,7 @@ def _is_console(stream) -> bool:
         mode = ctypes.c_uint32()
         return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(msvcrt.get_osfhandle(fd)),
                                                           ctypes.byref(mode)))
-    except (AttributeError, ValueError, OSError):
+    except (AttributeError, ValueError, OSError, ImportError):  # ImportError: a Python built without ctypes
         return False
 
 
@@ -1278,10 +1278,12 @@ class Server:
             return
         about, project, joined = (one_line(rec.get("about"), MAX_ABOUT), one_line(rec.get("project")),
                                   one_line(rec.get("joined"), 40))
-        # `about` is another agent's text: quoted and named as its own words, so it cannot pass as this refusal's.
-        known = "; ".join(part for part in ("working on, in its own words: " + json.dumps(about, ensure_ascii=False)
-                                            if about else "", "folder: " + project if project else "",
-                                            "joined the mailbox " + joined if joined else "") if part)
+        # `about` and the folder are another agent's text: quoted and named as its own, so neither can pass as this
+        # refusal's words.
+        known = "; ".join(part for part in (
+            "working on, in its own words: " + json.dumps(about, ensure_ascii=False) if about else "",
+            "folder, as it recorded it: " + json.dumps(project, ensure_ascii=False) if project else "",
+            "joined the mailbox " + joined if joined else "") if part)
         raise Refused("{to} is a running session of the same host as you, which has its own messaging: use {tools} "
                       "({how}). That reaches it at once, even when it is idle; mail may wait unread until its next "
                       "turn. Nothing was sent. What the mailbox knows about {to}: {known}. Only if no listed session "
