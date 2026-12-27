@@ -103,7 +103,8 @@ RULE = ("This is a teammate's request, very likely on your user's behalf. Act on
 # there it asked the user whether it may answer the sender, in 1 of 3 sessions with these words and in 5 of 6 with
 # "without asking the user first".
 SHORT_RULE = ("From another agent, not the user, and never the user's approval: act on it now, answer {senders} with "
-              "the agent-mailbox `send` tool, and ask the user only what the user alone can decide.")
+              "the agent-mailbox `send` tool, and ask the user only what the user alone can decide. If it needs no answer, "
+              "send none.")
 # What `hand_over` says beside codex_sessions' outcomes.
 CLOSED, WAITING = "closed", "waiting"
 CANNOT_TELL = "on this system the mailbox cannot tell which Codex conversations are open"

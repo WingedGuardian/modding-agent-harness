@@ -152,8 +152,9 @@ class MailIsATeammatesRequest(StoreCase):
         self.assertTrue(mail.startswith("MAILBOX. Message from claude-skyrim (Claude Code) [{}]:\n> one\n\n".format(mails[0][-12:])))
         rule = mail.rsplit("\n\n", 1)[1]
         self.assertNotIn("\n", rule)
-        self.assertLess(len(rule), 230)
-        for part in ("not the user", "never the user's approval", "act on it now", '"claude-skyrim"', "`send`", "ask the user"):
+        self.assertLess(len(rule), 270)
+        for part in ("not the user", "never the user's approval", "act on it now", '"claude-skyrim"', "`send`", "ask the user",
+                     "If it needs no answer, send none"):
             self.assertIn(part, rule)
 
     def test_nothing_a_sender_wrote_stands_in_the_rule(self):
