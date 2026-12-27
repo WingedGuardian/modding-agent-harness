@@ -2948,9 +2948,9 @@ class WhatASenderIsTold(StoreCase):
         return self.alice.send(name, "hello"), self.listed(name)
 
     def test_a_host_the_mailbox_cannot_start_is_named_as_the_reason(self):
-        self.join("opencode-skyrim", host="opencode")
-        for text in self.told("opencode-skyrim"):
-            self.assertIn('no way to start a session of host "opencode"', text)
+        self.join("gemini-skyrim", host="gemini")
+        for text in self.told("gemini-skyrim"):
+            self.assertIn('no way to start a session of host "gemini"', text)
 
     def test_a_claude_session_takes_its_mail_only_where_its_turn_end_hook_has_run(self):
         self.join("claude-x4")
