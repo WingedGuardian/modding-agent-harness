@@ -106,6 +106,27 @@ def publish_new(candidate, target):
     sync_dir(target.parent)
 
 
+def replace(part, target, aside):
+    """Put PART in the place of TARGET. Windows refuses that while a program has TARGET open, as an open agent session has
+    the hook script it runs. Such a file is moved into the folder ASIDE (same drive), where the program goes on reading
+    it, and PART takes its place; when that fails the old file is put back. One that cannot even be moved stays."""
+    part, target, aside = Path(part), Path(target), Path(aside)
+    try:
+        os.replace(part, target)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        aside.mkdir(parents=True, exist_ok=True)
+        old = aside / "{}-{}".format(uuid.uuid4().hex, target.name)
+        os.rename(target, old)
+        try:
+            os.rename(part, target)
+        except BaseException:
+            os.rename(old, target)
+            raise
+    sync_dir(target.parent)
+
+
 def atomic_json(path, data):
     import json
     path = Path(path)

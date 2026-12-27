@@ -20,6 +20,77 @@ def write(root, files):
         path.write_bytes(data)
 
 
+def running(path, share_delete=True):
+    """Hold PATH open the way Git Bash holds a script it runs: others may read, write and move it, not replace it."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                   wintypes.DWORD, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7 if share_delete else 3, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return lambda: kernel.CloseHandle(handle)
+
+
+@unittest.skipUnless(os.name == "nt", "elsewhere a file in use can be replaced")
+class FilesInUse(unittest.TestCase):
+    """An open Claude Code session runs the mailbox's wake script for hours: an update must not fail over that."""
+
+    prepare = lambda self, base, **kw: InstallationTests.prepare(self, base, **kw)      # noqa: E731
+
+    def test_a_script_that_a_session_is_running_is_updated_and_rolled_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, _, bundle, sha = self.prepare(Path(folder))
+            close = running(root / "owned.txt")
+            try:
+                result = installation.apply(root, bundle, sha, quiescent=True, reserve=0)
+                self.assertEqual((root / "owned.txt").read_bytes(), b"new")
+                kept, = (Path(result["journal"]) / "in-use").iterdir()
+                self.assertEqual(kept.read_bytes(), b"old")                 # what the running program goes on reading
+                again = running(root / "owned.txt")
+                try:
+                    installation.rollback(root, result["operation"], quiescent=True)
+                finally:
+                    again()
+                self.assertEqual((root / "owned.txt").read_bytes(), b"old")
+            finally:
+                close()
+
+    def test_a_file_that_cannot_even_be_moved_stays_and_the_update_says_so(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, _, bundle, sha = self.prepare(Path(folder))
+            close = running(root / "owned.txt", share_delete=False)
+            try:
+                with self.assertRaises(installation.UpgradeFailed):
+                    installation.apply(root, bundle, sha, quiescent=True, reserve=0)
+                self.assertEqual((root / "owned.txt").read_bytes(), b"old")
+                self.assertEqual(sorted(p.name for p in root.iterdir() if p.is_file()), ["owned.txt"])
+            finally:
+                close()
+
+    def test_when_the_new_file_cannot_take_the_place_the_old_one_is_put_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            write(base, {"target": b"old", "part": b"new"})
+            close, real, moves = running(base / "target"), os.rename, []
+
+            def rename(source, target):
+                moves.append(Path(source).name)
+                if len(moves) == 2:
+                    raise PermissionError("taken")
+                return real(source, target)
+            try:
+                with mock.patch.object(os, "rename", rename), self.assertRaises(PermissionError):
+                    durable.replace(base / "part", base / "target", base / "aside")
+                self.assertEqual((base / "target").read_bytes(), b"old")
+                self.assertEqual((base / "part").read_bytes(), b"new")
+            finally:
+                close()
+
+
 class InstallationTests(unittest.TestCase):
     def prepare(self, base, old=None, new=None, previous=None, source_mode=None):
         root, source, bundle = base / "installed", base / "source", base / "review"

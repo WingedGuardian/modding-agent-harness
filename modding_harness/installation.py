@@ -367,8 +367,7 @@ def apply(root, bundle, expected_sha256, choices=None, *, quiescent=False, reser
                 if row["before"] is None:
                     durable.publish_new(part, target)
                 else:
-                    os.replace(part, target)
-                    durable.sync_dir(target.parent)
+                    durable.replace(part, target, journal / "in-use")
                 published.append(row["path"])
                 if durable.digest(target, deadline) != row["after"]:
                     raise OSError("published upgrade file failed readback")
@@ -498,8 +497,7 @@ def rollback(root, operation, *, quiescent=False, deadline=None, notes_files=())
                         raise OSError("target changed before rollback publication")
                     _writable_target(target)
                     check_sources()
-                    os.replace(part, target)
-                    durable.sync_dir(target.parent)
+                    durable.replace(part, target, receipt / "in-use")
                     restored.append(row["path"])
                 durable.atomic_json(receipt / ("{:06d}-restored.json".format(len(restored) + len(retained))),
                                     {"v": 1, "path": row["path"]})
