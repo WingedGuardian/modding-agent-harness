@@ -255,13 +255,21 @@ def log_state(thread: str):
     return "", 0.0
 
 
-def log_has(thread: str, text: str) -> bool:
-    """True when TEXT stands in the newest part of the conversation's log: the message that carried it arrived."""
-    path, wanted = log_file(thread), text.encode("utf-8")
+def log_shows(thread: str, texts) -> set:
+    """Those of TEXTS that stand in the newest part of the conversation's log: the messages that carried them arrived.
+    One reading of the log for all of them."""
+    path, missing = log_file(thread), {text: text.encode("utf-8") for text in texts}
+    found = set()
     try:
-        return any(wanted in line for line in _lines_from_the_end(path)) if path is not None else False
+        for line in _lines_from_the_end(path) if path is not None and missing else ():
+            for text in [text for text, wanted in missing.items() if wanted in line]:
+                found.add(text)
+                del missing[text]
+            if not missing:
+                break
     except OSError:
-        return False
+        pass
+    return found
 
 
 def _seconds(stamp) -> float:

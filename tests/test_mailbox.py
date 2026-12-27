@@ -928,6 +928,15 @@ class WaitingForMail(StoreCase):
         self.assertIn("> not lost", text)
         self.assertIn("it may be a repeat", text)
 
+    def test_a_reopened_session_gets_what_was_on_its_way_when_its_window_closed(self):
+        """Not only after ten minutes, when some other session happens to start."""
+        self.alice.send("claude-skyrim", "on its way")
+        self.box.claim("claude-skyrim")
+        code, text = self.wait(max_seconds=5)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
+        self.assertIn("> on its way", text)
+        self.assertIn("it may be a repeat", text)
+
     def test_each_window_of_one_conversation_waits_for_its_own_mail(self):
         near, far = {"pid": 31, "start": "ft:1"}, {"pid": 32, "start": "ft:1"}
         for name, process in (("claude-one", near), ("claude-two", far)):
@@ -2466,7 +2475,7 @@ class FakeCodex:
         self.since = 0.0
         for name, value in (("find", self.find), ("conversations", lambda: [self.find(t) for t in self.open]),
                             ("titles", lambda: {t: row[2] for t, row in self.open.items()}),
-                            ("deliver", self.deliver), ("log_has", lambda thread, text: text in self.logged),
+                            ("deliver", self.deliver), ("log_shows", lambda thread, texts: self.logged & set(texts)),
                             ("log_state", lambda thread: (self.open[thread][1], self.since)),
                             ("of_process", self.of_process)):
             patch = mock.patch.object(codex_sessions, name, value)
@@ -2567,6 +2576,44 @@ class SendingToCodex(StoreCase):
         self.assertIn("> nearly lost", self.codex.given[0][1])
         self.assertIn("it may be a repeat", self.codex.given[0][1])
 
+    def test_the_shared_server_stores_nothing_so_an_interrupted_turn_keeps_nothing_waiting(self):
+        self.receiver(state="interrupted")
+        self.codex.since = time.time() - 9999
+        self.codex.answer = (codex_sessions.UNSURE, "no answer")
+        with mock.patch.object(mailbox.time, "sleep"):
+            self.alice.send("codex-skyrim", "hello")
+            self.handed_long_ago()
+            self.box.sweep()
+        self.assertEqual(len(self.codex.given), 2)
+
+    def test_an_interrupted_window_of_its_own_keeps_what_codex_stored(self):
+        self.receiver(shared=False, state="interrupted")
+        self.codex.since = time.time() - 9999
+        self.codex.answer = (codex_sessions.QUEUED, "")
+        self.alice.send("codex-skyrim", "until the user types")
+        self.handed_long_ago()
+        self.box.sweep()
+        self.assertEqual((len(self.codex.given), len(self.files("handed"))), (1, 1))
+
+    def test_a_record_that_cannot_be_read_just_now_gives_nothing_back(self):
+        self.receiver(shared=False, state="busy")
+        self.codex.answer = (codex_sessions.QUEUED, "")
+        self.alice.send("codex-skyrim", "Codex still has it")
+        self.handed_long_ago(700)
+        with mock.patch.object(self.box, "record", return_value=None):
+            self.box.prune()
+        self.assertEqual(len(self.files("handed")), 1)
+
+    def test_a_name_gives_up_its_mail_only_while_nobody_judges_what_is_on_its_way(self):
+        session = self.receiver(shared=False)
+        self.codex.answer = (codex_sessions.QUEUED, "")
+        self.alice.send("codex-skyrim", "queued")
+        session.rename("codex-reviewer")
+        with mailbox.locking.exclusive(self.box._dir("wake") / "codex-skyrim.lock", wait=0):
+            self.assertFalse(self.box.fold("codex-skyrim", into="codex-reviewer"))
+        self.assertEqual(len(self.files("handed")), 1)
+        self.assertTrue(self.box.fold("codex-skyrim", into="codex-reviewer"))
+
     def test_mail_on_its_way_to_a_name_the_session_gives_up_goes_along(self):
         session = self.receiver(shared=False)
         self.codex.answer = (codex_sessions.QUEUED, "")
@@ -2597,7 +2644,7 @@ class SendingToCodex(StoreCase):
     def test_an_unsure_delivery_the_log_shows_is_delivered(self):
         self.receiver()
         self.codex.answer = (codex_sessions.UNSURE, "no answer")
-        with mock.patch.object(codex_sessions, "log_has", return_value=True):
+        with mock.patch.object(codex_sessions, "log_shows", lambda thread, texts: set(texts)):
             self.assertIn("Delivered to codex-skyrim", self.alice.send("codex-skyrim", "hello"))
         self.assertEqual((self.files("inbox"), len(self.files("read"))), ([], 1))
 
@@ -3027,6 +3074,13 @@ class AntigravitySessions(StoreCase):
         self.assertIn("> message 4", self.given[1])
         self.assertIn("Act on it now", self.given[0])
         self.assertEqual(self.box.unread(name), 0)
+
+    def test_the_command_started_anew_gives_what_the_last_one_left_on_its_way(self):
+        name = self.server().session.name
+        self.alice.send(name, "on its way")
+        self.box.claim(name)
+        self.assertIsNone(self.wait(name))
+        self.assertIn("> on its way", self.given[0])
 
     def test_where_the_host_does_not_take_a_message_the_command_ends_with_it(self):
         """The end of a background command starts a turn too, and shows what it printed."""

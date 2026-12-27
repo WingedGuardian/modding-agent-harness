@@ -326,14 +326,16 @@ class Mailbox:
         there, unread and listed, and the caller tries again. Nothing is done to a NAME that is another membership's
         by now."""
         try:
-            with locking.exclusive(self._lock_path(name), wait=1.0):
+            with locking.exclusive(self._lock_path(name), wait=1.0), \
+                    locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):      # nobody settles its mail
                 rec, target = self.record(name), (self.record(into) or {}).get("token")
                 if rec is None or not isinstance(target, str):
                     return False                            # judged on a guess, own mail would read as a stranger's
                 if token is not None and rec.get("token") != token:
                     return True         # another session holds or held NAME since: its mail and record are its own
                 moved_all, moved = True, 0
-                for path in [p for kind in ("inbox", "handed") for p in sorted((self.base / kind / name).glob("*.json"))]:
+                for path in [p for kind in ("inbox", "handed")
+                             for p in sorted((self.base / kind / name).glob("*.json"))]:
                     copy = self._dir(path.parent.parent.name, into) / path.name       # one on its way stays that
                     try:
                         msg = _parse(_read_bytes(path))
@@ -423,7 +425,8 @@ class Mailbox:
                 moved = ""
             rows.append({"name": path.stem, "live": self.live(path.stem), "host": one_line(rec.get("host"), 32),
                          "project": one_line(rec.get("project")), "about": one_line(rec.get("about"), MAX_ABOUT),
-                         "joined": one_line(rec.get("joined"), 40), "unread": self.unread(path.stem) + self._on_its_way(path.stem),
+                         "joined": one_line(rec.get("joined"), 40),
+                         "unread": self.unread(path.stem) + self._on_its_way(path.stem),
                          "renamed_to": moved, "stand_in": rec.get("stand_in") is True})
         return rows
 
@@ -758,6 +761,11 @@ class Mailbox:
             except OSError:
                 continue
 
+    def give_back(self, name) -> None:
+        """Put what was on its way to NAME back into its inbox, marked. For the holder of its `.waiter` lock: only that
+        one claims mail there, so whoever claimed this has ended without giving it."""
+        self.settle(name, [p.stem for p in sorted((self.base / "handed" / name).glob("*.json"))], False, again=True)
+
     def hand_over(self, name):
         """Give the Codex session NAME its unread mail now -> (outcome, why): one of codex_sessions' outcomes, CLOSED,
         or WAITING when it was not tried."""
@@ -777,7 +785,7 @@ class Mailbox:
         outcome, why = codex_sessions.deliver(found, "MAILBOX. " + text)
         if outcome == codex_sessions.UNSURE:
             for _ in range(10):
-                if codex_sessions.log_has(thread, mails[-1][-12:]):
+                if codex_sessions.log_shows(thread, [mails[-1][-12:]]):
                     outcome, why = codex_sessions.DELIVERED, ""
                     break
                 time.sleep(0.3)
@@ -800,14 +808,19 @@ class Mailbox:
                 found = codex_sessions.find(thread)
                 state, since = codex_sessions.log_state(thread) if found is not None else ("", 0.0)
                 quiet = max(since, found.opened()) if found is not None else 0.0
-                for path in sorted(folder.glob("*.json")):
+                # The shared server stores nothing for later: there, only a running turn may still show it.
+                over = found is not None and (state == codex_sessions.IDLE or
+                                              found.shared and state != codex_sessions.BUSY)
+                paths = sorted(folder.glob("*.json"))
+                arrived = codex_sessions.log_shows(thread, [path.stem[-12:] for path in paths])
+                for path in paths:
                     try:
                         handed = path.stat().st_mtime
                     except OSError:
                         continue
-                    if codex_sessions.log_has(thread, path.stem[-12:]):
+                    if path.stem[-12:] in arrived:
                         self._settle(name, [path.stem], True, False)
-                    elif state == codex_sessions.IDLE and time.time() - max(handed, quiet) > HANDED_S:
+                    elif over and time.time() - max(handed, quiet) > HANDED_S:
                         self._settle(name, [path.stem], False, True)
         except (TimeoutError, OSError):
             return                                          # the next look tries again
@@ -906,7 +919,10 @@ class Mailbox:
             # for a closed conversation as long as it takes: `_confirm` settles those.
             try:
                 name = path.parent.name
-                if (self.record(name) or {}).get("host") != "codex" and now - path.stat().st_mtime > 600:
+                rec = self.record(name)
+                if rec is None and (self.base / "sessions" / (name + ".json")).exists():
+                    continue                                # not readable just now: it may be a Codex session's
+                if (rec or {}).get("host") != "codex" and now - path.stat().st_mtime > 600:
                     with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
                         if now - path.stat().st_mtime > 600:            # looked at again: not another copy's by now
                             self._settle(name, [path.stem], False, True)
@@ -1195,6 +1211,7 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
             return 0, ""
         result, looks, gone = (0, ""), 0, 0
         try:
+            box.give_back(name)
             while clock() < deadline:
                 switch = wake_switch(environ, box.base)
                 if _newer_waiter(turn, mine) or switch == "off":
@@ -1268,6 +1285,7 @@ def wait_in_background(name, box=None, poll=WAKE_POLL_S, sleep=time.sleep, envir
     token, gone = (box.record(name) or {}).get("token"), 0
     try:
         with locking.exclusive(box._dir("wake") / (name + ".waiter"), wait=lock_wait):
+            box.give_back(name)
             while True:
                 gone = 0 if box.live(name) else gone + 1
                 if gone >= 2:                               # twice running: one failed look is not an ended session

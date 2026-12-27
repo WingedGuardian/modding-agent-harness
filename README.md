@@ -353,7 +353,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   Code's and Codex's own files; where those are missing the name works.
 - **Nothing is lost or repeated unsaid.** A message leaves the inbox before it is handed over and comes back when it was
   not taken. Until its arrival is known it counts as unread. For Codex the conversation's log decides: a message that it
-  does not show after the conversation was open and idle for a minute comes again, marked as a possible repeat. For
+  does not show after the conversation was open and idle for a minute comes again, marked as a possible repeat. (Moving a
+  conversation from one kind of Codex window to the other while a stored message waits can cause such a repeat.) For
   Claude Code a message counts as read once the turn-end hook has written it out; Claude Code confirms nothing beyond
   that, so a window closed in that instant can still lose one.
 - **Limits:** 20 deliveries an hour and 100 a day to one session, so two agents cannot answer each other without end;

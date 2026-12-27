@@ -177,9 +177,8 @@ class WhatTheLogSays(CodexHome):
 
     def test_a_message_that_arrived_is_found_by_its_mail_id(self):
         self.log(ONE, [{"type": "response_item", "text": "(mail 3c5767e0db1c)"}] + [event("token_count")] * 5)
-        self.assertTrue(codex.log_has(ONE, "3c5767e0db1c"))
-        self.assertFalse(codex.log_has(ONE, "ffffffffffff"))
-        self.assertFalse(codex.log_has(TWO, "3c5767e0db1c"))
+        self.assertEqual(codex.log_shows(ONE, ["3c5767e0db1c", "ffffffffffff"]), {"3c5767e0db1c"})
+        self.assertEqual(codex.log_shows(TWO, ["3c5767e0db1c"]), set())
 
 
 FAKE = textwrap.dedent('''
