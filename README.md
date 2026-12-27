@@ -331,7 +331,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   | Any other host | the MAILBOX line of its prompt hook, or its next `read` | waits | waits |
 
   - Codex: the mailbox finds a conversation by the lock file Codex holds open for it, so a window needs no mailbox call
-    first. A Codex window shows such a message from 0.180.0 on; 0.179.0 works on it without showing it. In a window's
+    first. A reopened window takes its name and its mail back within a minute, with nothing typed; in the shared
+    server that needs a conversation that was sent to by title or had used the mailbox. A Codex window shows such a message from 0.180.0 on; 0.179.0 works on it without showing it. In a window's
     own process it looks like typed text, and says that it is not. Not reached: `codex exec` and other commands without
     a window, and conversations on macOS (no way to ask who holds the file).
   - Claude Code: register the wait as a `Stop` hook marked `asyncRewake`, with a `timeout` longer than six hours,

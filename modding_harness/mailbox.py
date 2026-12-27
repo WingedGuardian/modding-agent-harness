@@ -1454,6 +1454,8 @@ class Server:
         # Said once, at the front of a tool answer: what happened to this session's name. `_gather`: names this
         # conversation left behind may still hold mail to be moved over.
         self._notice, self._gather = "", False
+        # A tool call and the waker may both find out which conversation this is, and change the session's name.
+        self._naming = threading.RLock()
 
     def on_initialize(self, params) -> str:
         if self.session is not None:                 # a second initialize keeps the first membership
@@ -1495,8 +1497,18 @@ class Server:
         """A Codex server also looks for mail that waited for a closed Codex conversation (`Mailbox.sweep`): whoever
         opens one again starts such a server with it. Started whatever the switch says: each look checks it."""
         if self.waker is None:
-            self.waker = _Waker(self.box)
+            self.waker = _Waker(self.look)
             self.waker.start()
+
+    def look(self) -> None:
+        """One look of the waker. A window that runs in a process of its own is asked which conversation that is, for an
+        agent that has not used the mailbox yet: so a reopened window takes back its name and its mail by itself."""
+        with self._naming:
+            if self.host == "codex" and self.session is not None and not self.session._meta.get("session_id"):
+                found = codex_sessions.of_process((self.session._meta.get("host_process") or {}).get("pid"))
+                if found is not None:
+                    self._note_conversation({"threadId": found.thread})
+        self.box.sweep()
 
     def close(self) -> None:
         if self.waker is not None:
@@ -1679,7 +1691,8 @@ class Server:
         if self.session is None:
             raise Refused("the mailbox could not join a name for this session; see `sessions`")
         args = args or {}
-        self._note_conversation(meta)
+        with self._naming:
+            self._note_conversation(meta)
         notice, self._notice = self._notice, ""              # said once, with this call's answer or its refusal
         try:
             answer = self._answer(tool, args)
@@ -1735,7 +1748,8 @@ class Server:
             return "\n".join(lines)
         if tool == "join":
             name, old, token = args.get("name") or self.session.name, self.session.name, self.session._token
-            self.session.rename(check_name(name), args.get("about"), chosen=bool(args.get("name")))
+            with self._naming:
+                self.session.rename(check_name(name), args.get("about"), chosen=bool(args.get("name")))
             left = ""
             if old != self.session.name:
                 # Its unread mail comes along: no session is given the old name any more, so nobody would read it.
@@ -1753,14 +1767,14 @@ class Server:
 class _Waker(threading.Thread):
     """Hands over mail that waited for a closed Codex conversation, every SWEEP_S, until closed."""
 
-    def __init__(self, box):
+    def __init__(self, look):
         super().__init__(name="agent-mailbox-waker", daemon=True)
-        self.box, self._stopped = box, threading.Event()
+        self._look, self._stopped = look, threading.Event()
 
     def run(self) -> None:
         while not self._stopped.wait(SWEEP_S):
             try:
-                self.box.sweep()
+                self._look()
             except Exception:                               # noqa: BLE001 -- the next look tries again
                 pass
 

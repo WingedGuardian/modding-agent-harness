@@ -2557,6 +2557,44 @@ class SendingToCodex(StoreCase):
         self.alice.send("codex-skyrim", "hello")
         self.assertEqual(self.codex.given[0][0], T1)
 
+    def window(self, pid=7):
+        """A Codex window's mailbox server, whose agent has not used the mailbox."""
+        server = mailbox.Server(self.box, "skyrim", "C:/game")
+        with mock.patch.object(processes, "host_process", return_value={"pid": pid, "start": "ft:1"}), \
+                mock.patch.object(mailbox._Waker, "start"):
+            server.on_initialize({"clientInfo": {"name": "codex-mcp-client"}})
+        self.addCleanup(server.close)
+        return server
+
+    def test_a_window_reopened_without_a_word_takes_its_name_and_its_mail_back(self):
+        self.codex.open[T1] = (False, "idle", "Review plan")
+        first = self.window()
+        first.look()
+        self.assertEqual(self.box.record("codex-skyrim")["session_id"], T1)
+        first.close()
+        del self.codex.open[T1]
+        self.alice.send("codex-skyrim", "for later")
+        self.codex.open[T1] = (False, "idle", "Review plan")
+        again = self.window()
+        again.look()
+        self.assertEqual(again.session.name, "codex-skyrim")
+        self.assertIn("> for later", self.codex.given[0][1])
+
+    def test_a_window_collects_what_an_older_mailbox_copy_left_for_it(self):
+        """An older sender only stores the message: it knows no other way to hand one over."""
+        self.codex.open[T1] = (False, "idle", "")
+        server = self.window()
+        with mock.patch.object(mailbox.Mailbox, "hand_over", return_value=(mailbox.CLOSED, "")):
+            self.alice.send("codex-skyrim", "stored only")
+        server.look()
+        self.assertIn("> stored only", self.codex.given[0][1])
+
+    def test_a_server_in_the_shared_process_guesses_no_conversation(self):
+        self.codex.open[T1] = (True, "idle", "Review plan")
+        server = self.window()
+        server.look()
+        self.assertIsNone(self.box.record("codex-skyrim")["session_id"])
+
     def test_an_open_session_whose_conversation_is_not_known_is_to_be_named_by_title(self):
         self.join("codex-skyrim", host="codex", host_process={"pid": 99, "start": "ft:1"})
         self.assertIn("send to its title", self.alice.send("codex-skyrim", "hello"))
