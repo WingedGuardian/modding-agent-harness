@@ -44,6 +44,7 @@ without end. `mailbox.py wake off` (the file wake/OFF) or MODDING_HARNESS_MAILBO
 from __future__ import annotations
 
 import datetime
+import io
 import json
 import os
 import re
@@ -56,10 +57,10 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from . import codex_sessions, durable, locking, processes
+    from . import codex_sessions, durable, locking, opencode_sessions, processes
 else:                                                   # run as a file from a vendored copy
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from modding_harness import codex_sessions, durable, locking, processes
+    from modding_harness import codex_sessions, durable, locking, opencode_sessions, processes
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")        # \Z: `$` would also match before a final line break
 MAX_TEXT = 8192                    # bytes of one message, UTF-8
@@ -474,11 +475,15 @@ class Mailbox:
         """`sessions` with what each session is called on screen and what it is doing: `title`, `state` and `open`. An
         open Codex conversation that never joined is listed too, with no `name` and its conversation as `thread`."""
         rows, claude, titles = self.sessions(), claude_sessions(), codex_sessions.titles()
+        opencode = opencode_sessions.open_sessions(self.base)
         by_name = {row["name"]: row for row in rows}
         for row in rows:
             rec = self.record(row["name"]) or {}
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else ""
             told = claude.get(sid, {}) if row["host"] == "claude" else {}
+            if row["host"] == "opencode":
+                told = opencode.get(sid) or (next((o for o in opencode.values() if o["active"] and
+                                                   o["process"] == rec.get("host_process")), {}) if not sid else {})
             row.update(open=row["live"], thread="", state=told.get("state", ""),
                        title=one_line(told.get("title") or (titles.get(sid) if row["host"] == "codex" else ""), 80))
             if row["host"] == "codex" and sid:
@@ -581,6 +586,9 @@ class Mailbox:
         elif host == "antigravity":
             if not self.waiting(name):
                 return "its agent has not started the command that waits for its mail"
+        elif host == "opencode":
+            if not self.waiting(name):
+                return "the mailbox plugin does not run in its window, or it had no turn there yet"
         else:
             return "the mailbox has no way to start a session of host {}".format(json.dumps(host, ensure_ascii=False))
         switch = wake_switch({}, self.base)                 # the file only: this process's environment is not its
@@ -1525,10 +1533,13 @@ TOOLS = [
 # refused unless the sender says it cannot be done.
 # Hosts of which one process can run several conversations: there a process never identifies a session whose
 # conversation is known to be another one.
-MANY_PER_PROCESS = ("codex", "antigravity")
+MANY_PER_PROCESS = ("codex", "antigravity", "opencode")
 # Where Antigravity names the conversation in a tool call's `_meta` (measured, CLI 1.6.4). The root one comes first: a
 # subagent's call belongs to the conversation that started it.
 ANTIGRAVITY_IDS = ("antigravity.google/root_conversation_id", "antigravity.google/conversation_id")
+# The argument the OpenCode plugin adds to each call of a mailbox tool (OpenCode itself names no session there); it is
+# taken out before the tool sees it.
+OPENCODE_ID = "_session"
 NATIVE_MESSAGING = {"claude": ("ListAgents, then SendMessage",
                                "ListAgents lists this computer's Claude Code sessions by title")}
 
@@ -1623,8 +1634,8 @@ class Server:
             self._gather_names()
             return
         meta = meta if isinstance(meta, dict) else {}
-        if self.host == "antigravity":
-            self._note_antigravity(meta)
+        if self.host in ("antigravity", "opencode"):
+            self._note_named(meta)
             return
         turn = meta.get("x-codex-turn-metadata")
         turn = turn if isinstance(turn, dict) else None
@@ -1650,9 +1661,10 @@ class Server:
         self._gather_names()
         self._start_waker()
 
-    def _note_antigravity(self, meta) -> None:
-        """The conversation this Antigravity tool call belongs to. Raises only Refused: see `_note_conversation`."""
-        thread = next((meta[key] for key in ANTIGRAVITY_IDS
+    def _note_named(self, meta) -> None:
+        """The conversation this Antigravity or OpenCode tool call belongs to. Raises only Refused: see
+        `_note_conversation`."""
+        thread = next((meta[key] for key in ANTIGRAVITY_IDS + (OPENCODE_ID,)
                        if isinstance(meta.get(key), str) and _THREAD_RE.match(meta[key])), None)
         known = self.session._meta.get("session_id")
         if thread and known and thread != known:
@@ -1788,7 +1800,10 @@ class Server:
     def call(self, tool, args, meta=None) -> str:
         if self.session is None:
             raise Refused("the mailbox could not join a name for this session; see `sessions`")
-        args = args or {}
+        args = dict(args or {})
+        named = args.pop(OPENCODE_ID, None)
+        if self.host == "opencode":
+            meta = {OPENCODE_ID: named}
         with self._naming:
             self._note_conversation(meta)
         notice, self._notice = self._notice, ""              # said once, with this call's answer or its refusal
@@ -1928,6 +1943,7 @@ def main(argv=None) -> int:
     a = sub.add_parser("wait-as", help="give the Antigravity session NAME its mail as it comes, for as long as it runs; "
                                        "its agent starts this once as a background command")
     a.add_argument("name")
+    sub.add_parser("carry", help="hand the mail of one OpenCode window's sessions to its plugin (JSON lines)")
     k = sub.add_parser("wake", help="turn waking idle sessions on or off for this computer, or say which it is")
     k.add_argument("state", choices=("on", "off", "status"))
     sub.add_parser("status", help="list sessions and unread counts")
@@ -1946,6 +1962,10 @@ def main(argv=None) -> int:
             sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
             sys.stdout.buffer.flush()
         return wait_for_mail(sys.stdin.buffer.read(1024 * 1024), max_seconds=args.max_seconds, show=show)[0]
+    if args.command == "carry":
+        window = processes.host_process()
+        lines = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+        return opencode_sessions.carry(Mailbox(), window, lines, sys.stdout) if window else 1
     if args.command == "wait-as":
         try:
             line = wait_in_background(args.name)

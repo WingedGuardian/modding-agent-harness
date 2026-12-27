@@ -158,6 +158,31 @@ class Antigravity(Base):
         self.assertEqual(self.remove("antigravity"), [])
 
 
+class OpenCode(Base):
+    """One JSON file as well (see Antigravity), in OpenCode's own shape and beside the project's opencode.json."""
+    FILE = ".opencode/opencode.json"
+
+    def test_the_server_is_added_updated_and_taken_out_again(self):
+        (self.root / "opencode.json").write_text('{"model": "x"}')
+        self.assertEqual(self.add("opencode"), [str(self.root / self.FILE)])
+        self.assertEqual(json.loads((self.root / self.FILE).read_text(encoding="utf-8")),
+                         {"mcp": {"agent-mailbox": {"type": "local", "command": [CMD] + ARGS, "enabled": True}}})
+        self.assertEqual(self.add("opencode"), [])
+        self.assertEqual(reg.check(self.root, "opencode", "agent-mailbox", "new", ARGS, self.state), "outdated")
+        self.remove("opencode")
+        self.assertFalse((self.root / self.FILE).exists())
+        self.assertEqual((self.root / "opencode.json").read_text(), '{"model": "x"}')
+
+    def test_an_entry_it_did_not_write_is_left_alone(self):
+        (self.root / ".opencode").mkdir()
+        text = json.dumps({"mcp": {"agent-mailbox": {"type": "remote", "url": "x"}}})
+        (self.root / self.FILE).write_text(text)
+        for act in (self.add, self.remove):
+            with self.assertRaises(reg.Refused):
+                act("opencode")
+        self.assertEqual((self.root / self.FILE).read_text(), text)
+
+
 class Codex(Base):
     def config(self):
         return (self.root / ".codex/config.toml").read_text(encoding="utf-8")

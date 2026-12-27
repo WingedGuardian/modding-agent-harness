@@ -13,6 +13,9 @@ marker, or an inline `mcp_servers = {...}` (after which a `[mcp_servers.x]` head
 Antigravity: `<root>/.agents/mcp_config.json` (`mcpServers.<name>`, command and args). Whether it asks before a call is
 the user's own Antigravity permission setting; nothing is written for that.
 
+OpenCode: `<root>/.opencode/opencode.json` (`mcp.<name>`, type local, command as one list). Its plugin
+`agent_mailbox.mjs` takes the command from there.
+
 Ownership is recorded, not guessed. Every write keeps a backup of the file and a receipt: the file's hash before
 this tool first touched it and after its latest write, the entry it wrote, and which list items (enabled server,
 allowed tools) it added. So:
@@ -31,12 +34,16 @@ import re
 import uuid
 from pathlib import Path
 
-HOSTS = ("claude", "codex", "antigravity")
+HOSTS = ("claude", "codex", "antigravity", "opencode")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MARK = "# {}: added by modding-agent-harness mcp_registration; remove it with the same tool"
 CLAUDE_FILES = (".mcp.json", ".claude/settings.local.json")
 CODEX_FILE = ".codex/config.toml"
 ANTIGRAVITY_FILE = ".agents/mcp_config.json"
+OPENCODE_FILE = ".opencode/opencode.json"      # read beside the project's own opencode.json(c), which stays untouched
+
+
+ONE_FILE = {"antigravity": ANTIGRAVITY_FILE, "opencode": OPENCODE_FILE}
 
 
 class Refused(Exception):
@@ -148,10 +155,14 @@ def _dump_json(value, like) -> bytes:
     return text.encode("utf-8").replace(b"\n", _newline(like))
 
 
-def _servers(mcp, rel):
-    servers = mcp.get("mcpServers", {})
+def _key(agent) -> str:
+    return "mcp" if agent == "opencode" else "mcpServers"
+
+
+def _servers(mcp, rel, agent=""):
+    servers = mcp.get(_key(agent), {})
     if not isinstance(servers, dict):
-        raise Refused("{} has an mcpServers value that is not an object".format(rel))
+        raise Refused("{} has an {} value that is not an object".format(rel, _key(agent)))
     return servers
 
 
@@ -159,25 +170,25 @@ def _json_plan(root: Path, state, agent, name, rel, entry):
     """-> (changes, status) for the entry in one JSON file; status is ok | missing | outdated | different."""
     raw = _read(root / rel)
     config = _load_json(raw, rel)
-    present = _servers(config, rel).get(name)
+    present = _servers(config, rel, agent).get(name)
     if present == entry:
         return [], "ok"
     if present is not None and not (state is not None and _receipt(state, agent, name, rel).get("entry") == present):
         return [], "different"
-    config.setdefault("mcpServers", {})[name] = entry
+    config.setdefault(_key(agent), {})[name] = entry
     return [(rel, raw, _dump_json(config, raw), {"entry": entry})], "missing" if present is None else "outdated"
 
 
 def _json_remove(root: Path, state: Path, agent, name, rel, entry) -> list:
     raw = _read(root / rel)
     config = _load_json(raw, rel)
-    present = _servers(config, rel).get(name)
+    present = _servers(config, rel, agent).get(name)
     if present is None:
         return []
     if present != entry and _receipt(state, agent, name, rel).get("entry") != present:
         raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, rel))
     if not _restore(root, state, agent, name, rel):
-        del config["mcpServers"][name]
+        del config[_key(agent)][name]
         _write(root / rel, _dump_json(config, raw))
         _receipt_path(state, agent, name, rel).unlink(missing_ok=True)
     return [str(root / rel)]
@@ -348,6 +359,8 @@ def _check_args(agent, name):
 
 
 def _entry(agent, command, args):
+    if agent == "opencode":
+        return {"type": "local", "command": [str(command)] + [str(a) for a in args], "enabled": True}
     entry = {"command": str(command), "args": [str(a) for a in args]}
     return dict({"type": "stdio"}, **entry) if agent == "claude" else entry
 
@@ -355,8 +368,8 @@ def _entry(agent, command, args):
 def _plan(root: Path, agent, name, command, args, state):
     if agent == "claude":
         return _claude_plan(root, state, name, _entry(agent, command, args))
-    if agent == "antigravity":
-        return _json_plan(root, state, agent, name, ANTIGRAVITY_FILE, _entry(agent, command, args))
+    if agent in ONE_FILE:
+        return _json_plan(root, state, agent, name, ONE_FILE[agent], _entry(agent, command, args))
     return _codex_plan(root, name, str(command), [str(a) for a in args])
 
 
@@ -385,6 +398,6 @@ def remove(root, agent, name, command, args, state) -> list:
     root = Path(root)
     if agent == "claude":
         return _claude_remove(root, Path(state), name, _entry(agent, command, args))
-    if agent == "antigravity":
-        return _json_remove(root, Path(state), agent, name, ANTIGRAVITY_FILE, _entry(agent, command, args))
+    if agent in ONE_FILE:
+        return _json_remove(root, Path(state), agent, name, ONE_FILE[agent], _entry(agent, command, args))
     return _codex_remove(root, Path(state), name)
