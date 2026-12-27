@@ -10,6 +10,9 @@ server ("requires approval, but approval policy is never"; measured on Codex 0.1
 so the file is never re-serialised: the block is appended and recognised as text. A table of that name without the
 marker, or an inline `mcp_servers = {...}` (after which a `[mcp_servers.x]` header is invalid TOML), is refused.
 
+Antigravity: `<root>/.agents/mcp_config.json` (`mcpServers.<name>`, command and args). Whether it asks before a call is
+the user's own Antigravity permission setting; nothing is written for that.
+
 Ownership is recorded, not guessed. Every write keeps a backup of the file and a receipt: the file's hash before
 this tool first touched it and after its latest write, the entry it wrote, and which list items (enabled server,
 allowed tools) it added. So:
@@ -28,11 +31,12 @@ import re
 import uuid
 from pathlib import Path
 
-HOSTS = ("claude", "codex")
+HOSTS = ("claude", "codex", "antigravity")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MARK = "# {}: added by modding-agent-harness mcp_registration; remove it with the same tool"
 CLAUDE_FILES = (".mcp.json", ".claude/settings.local.json")
 CODEX_FILE = ".codex/config.toml"
+ANTIGRAVITY_FILE = ".agents/mcp_config.json"
 
 
 class Refused(Exception):
@@ -125,7 +129,7 @@ def _restore(root: Path, state: Path, agent, name, rel) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------- Claude Code (JSON)
+# --------------------------------------------------------------------------- a JSON file with an mcpServers object
 
 def _load_json(data, rel):
     if data is None:
@@ -151,6 +155,36 @@ def _servers(mcp, rel):
     return servers
 
 
+def _json_plan(root: Path, state, agent, name, rel, entry):
+    """-> (changes, status) for the entry in one JSON file; status is ok | missing | outdated | different."""
+    raw = _read(root / rel)
+    config = _load_json(raw, rel)
+    present = _servers(config, rel).get(name)
+    if present == entry:
+        return [], "ok"
+    if present is not None and not (state is not None and _receipt(state, agent, name, rel).get("entry") == present):
+        return [], "different"
+    config.setdefault("mcpServers", {})[name] = entry
+    return [(rel, raw, _dump_json(config, raw), {"entry": entry})], "missing" if present is None else "outdated"
+
+
+def _json_remove(root: Path, state: Path, agent, name, rel, entry) -> list:
+    raw = _read(root / rel)
+    config = _load_json(raw, rel)
+    present = _servers(config, rel).get(name)
+    if present is None:
+        return []
+    if present != entry and _receipt(state, agent, name, rel).get("entry") != present:
+        raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, rel))
+    if not _restore(root, state, agent, name, rel):
+        del config["mcpServers"][name]
+        _write(root / rel, _dump_json(config, raw))
+        _receipt_path(state, agent, name, rel).unlink(missing_ok=True)
+    return [str(root / rel)]
+
+
+# --------------------------------------------------------------------------- Claude Code
+
 def _lists(local, rel):
     enabled = local.get("enabledMcpjsonServers", [])
     perms = local.get("permissions", {})
@@ -163,18 +197,11 @@ def _lists(local, rel):
 def _claude_plan(root: Path, state, name, entry):
     """-> (changes, status) where status is ok | missing | outdated | different."""
     mcp_rel, local_rel = CLAUDE_FILES
-    mcp_raw, local_raw = _read(root / mcp_rel), _read(root / local_rel)
-    mcp, local = _load_json(mcp_raw, mcp_rel), _load_json(local_raw, local_rel)
-    servers = _servers(mcp, mcp_rel)
-    present = servers.get(name)
-    ours = state is not None and present is not None and _receipt(state, "claude", name, mcp_rel).get("entry") == present
-    if present is not None and present != entry and not ours:
-        return [], "different"
-    changes, status = [], "ok"
-    if present != entry:
-        mcp.setdefault("mcpServers", {})[name] = entry
-        changes.append((mcp_rel, mcp_raw, _dump_json(mcp, mcp_raw), {"entry": entry}))
-        status = "outdated" if present is not None else "missing"
+    local_raw = _read(root / local_rel)
+    local = _load_json(local_raw, local_rel)
+    changes, status = _json_plan(root, state, "claude", name, mcp_rel, entry)
+    if status == "different":
+        return [], status
     enabled, allow = _lists(local, local_rel)
     tool, added = "mcp__" + name, []
     if name not in enabled:
@@ -191,22 +218,10 @@ def _claude_plan(root: Path, state, name, entry):
 
 def _claude_remove(root: Path, state: Path, name, entry) -> list:
     mcp_rel, local_rel = CLAUDE_FILES
-    mcp_raw = _read(root / mcp_rel)
-    mcp = _load_json(mcp_raw, mcp_rel)
-    servers = _servers(mcp, mcp_rel)
-    present = servers.get(name)
-    if present is not None and present != entry and _receipt(state, "claude", name, mcp_rel).get("entry") != present:
-        raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, mcp_rel))
     local_raw = _read(root / local_rel)
     local = _load_json(local_raw, local_rel)                 # refuse a broken file before changing anything
     added = set(_receipt(state, "claude", name, local_rel).get("added", []))
-    done = []
-    if present is not None:
-        if not _restore(root, state, "claude", name, mcp_rel):
-            del servers[name]
-            _write(root / mcp_rel, _dump_json(mcp, mcp_raw))
-            _receipt_path(state, "claude", name, mcp_rel).unlink(missing_ok=True)
-        done.append(str(root / mcp_rel))
+    done = _json_remove(root, state, "claude", name, mcp_rel, entry)
     if local_raw is not None and added:
         if not _restore(root, state, "claude", name, local_rel):
             enabled, allow = _lists(local, local_rel)
@@ -332,18 +347,24 @@ def _check_args(agent, name):
         raise Refused("a server name is 1-64 characters of letters, digits, '_' and '-'")
 
 
-def _entry(command, args):
-    return {"type": "stdio", "command": str(command), "args": [str(a) for a in args]}
+def _entry(agent, command, args):
+    entry = {"command": str(command), "args": [str(a) for a in args]}
+    return dict({"type": "stdio"}, **entry) if agent == "claude" else entry
+
+
+def _plan(root: Path, agent, name, command, args, state):
+    if agent == "claude":
+        return _claude_plan(root, state, name, _entry(agent, command, args))
+    if agent == "antigravity":
+        return _json_plan(root, state, agent, name, ANTIGRAVITY_FILE, _entry(agent, command, args))
+    return _codex_plan(root, name, str(command), [str(a) for a in args])
 
 
 def check(root, agent, name, command, args, state=None) -> str:
     """ok (present as asked), missing, outdated (this tool's own entry with other values: `add` updates it), or
     different (an entry of that name this tool did not write)."""
     _check_args(agent, name)
-    root = Path(root)
-    if agent == "claude":
-        return _claude_plan(root, state, name, _entry(command, args))[1]
-    return _codex_plan(root, name, str(command), [str(a) for a in args])[1]
+    return _plan(Path(root), agent, name, command, args, state)[1]
 
 
 def add(root, agent, name, command, args, state) -> list:
@@ -351,10 +372,7 @@ def add(root, agent, name, command, args, state) -> list:
     Refuses an entry of that name it did not write."""
     _check_args(agent, name)
     root = Path(root)
-    if agent == "claude":
-        changes, status = _claude_plan(root, state, name, _entry(command, args))
-    else:
-        changes, status = _codex_plan(root, name, str(command), [str(a) for a in args])
+    changes, status = _plan(root, agent, name, command, args, state)
     if status == "different":
         raise Refused("{} already has a {} server that this tool did not write (or, for Codex, an inline "
                       "mcp_servers table); reconcile it by hand".format(agent, name))
@@ -366,5 +384,7 @@ def remove(root, agent, name, command, args, state) -> list:
     _check_args(agent, name)
     root = Path(root)
     if agent == "claude":
-        return _claude_remove(root, Path(state), name, _entry(command, args))
+        return _claude_remove(root, Path(state), name, _entry(agent, command, args))
+    if agent == "antigravity":
+        return _json_remove(root, Path(state), agent, name, ANTIGRAVITY_FILE, _entry(agent, command, args))
     return _codex_remove(root, Path(state), name)

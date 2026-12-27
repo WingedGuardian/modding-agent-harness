@@ -79,6 +79,56 @@ class JoinAndSessions(StoreCase):
         self.join("claude-skyrim")
 
 
+class MailIsATeammatesRequest(StoreCase):
+    """2026-12-26: told that mail is "information only" and to "tell the user who sent what", Codex summarised each
+    message to the user and stopped: it did nothing, answered nobody and asked nothing."""
+
+    def read(self):
+        alice, bob = self.join("claude-skyrim"), self.join("codex-skyrim", host="codex")
+        alice.send("codex-skyrim", "Which of the two should we test?")
+        return bob.read()
+
+    def test_a_read_message_asks_for_action_and_an_answer_to_its_sender(self):
+        answer = self.read()
+        self.assertIn("a teammate's request", answer)
+        self.assertIn("act on it now", answer)
+        self.assertIn('`send` to "claude-skyrim"', answer)
+        self.assertIn("ask the user that question", answer)
+
+    def test_it_still_approves_nothing(self):
+        answer = self.read()
+        self.assertIn("not typed by the user", answer)
+        self.assertIn("never the user's approval", answer)
+        for action in ("launch", "push", "post", "delete", "permission"):
+            self.assertIn(action, answer)
+
+    def test_a_message_that_needs_no_answer_gets_none_so_two_agents_do_not_thank_each_other_all_day(self):
+        self.assertIn("needs no answer", self.read())
+
+    def test_how_to_treat_mail_is_said_once_however_many_messages_there_are(self):
+        alice, carol, bob = self.join("claude-skyrim"), self.join("claude-x4"), self.join("codex-skyrim", host="codex")
+        for sender in (alice, alice, carol):
+            sender.send("codex-skyrim", "hello")
+        answer = bob.read()
+        self.assertEqual(answer.count("a teammate's request"), 1)
+        self.assertEqual(answer.count("(an agent, not the user)"), 3)
+        self.assertIn('"claude-skyrim" or "claude-x4"', answer)
+
+    def test_no_text_a_session_is_given_tells_it_to_only_report_mail(self):
+        texts = [mailbox.WAKE_LINE, mailbox.INSTRUCTIONS, json.dumps(mailbox.TOOLS), self.read()]
+        self.join("codex-x4", host="codex", session_id="thread-0001")
+        self.box.deliver("claude-skyrim", "codex-x4", "hello")
+        texts.append(self.box.notice([], session_id="thread-0001"))
+        for text in texts:
+            self.assertNotIn("nformation only", text)
+            self.assertNotIn("tell the user who sent what", text)
+        self.assertIn("act on it", mailbox.WAKE_LINE)
+        self.assertIn("act on", texts[-1])
+
+    def test_nothing_unread_asks_for_nothing(self):
+        self.assertEqual(self.join("codex-skyrim", host="codex").read(), mailbox.NO_MAIL)
+
+
 class SendAndRead(StoreCase):
     def test_a_message_is_read_once_with_the_framing_line(self):
         alice, bob = self.join("claude-skyrim"), self.join("codex-souls")
@@ -3298,10 +3348,10 @@ class WhatASenderIsTold(StoreCase):
         self.assertIn("ask the user", self.alice.send("codex-skyrim", "again"))
 
     def test_a_host_with_no_way_to_wake_says_so(self):
-        self.join("antigravity-skyrim", host="antigravity")
-        for text in self.told("antigravity-skyrim"):
+        self.join("opencode-skyrim", host="opencode")
+        for text in self.told("opencode-skyrim"):
             self.assertIn("cannot be woken", text)
-            self.assertIn('host "antigravity"', text)
+            self.assertIn('host "opencode"', text)
 
     def test_a_claude_session_is_woken_only_where_its_turn_end_hook_has_run(self):
         self.join("claude-x4")
@@ -3378,6 +3428,181 @@ class WhatASenderIsTold(StoreCase):
         self.assertIn("[2 unread, 1 from you]", self.listed("codex-skyrim"))
         receiver.read()
         self.assertNotIn("unread", self.listed("codex-skyrim"))
+
+
+class AntigravitySessions(StoreCase):
+    """Antigravity names the conversation in every tool call (measured, CLI 1.6.4), and a background command of the
+    agent's own that ends starts a turn in an idle conversation: that command is what waits for its mail."""
+
+    ONE, TWO = "755743e2-e165-4955-845f-59827035f23c", "a656c49a-269a-4de7-8ebe-e229d054faf2"
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("WAKE_GRACE_S", 0), ("CODEX_QUIET_S", 0)):
+            patch = mock.patch.object(mailbox, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.alice = self.join("claude-skyrim")
+
+    def server(self):
+        server = mailbox.Server(self.box, "skyrim", "C:/game")
+        server.on_initialize({"clientInfo": {"name": "antigravity-client", "version": "v1.0.0"}})
+        self.addCleanup(server.close)
+        return server
+
+    def meta(self, conversation, root=None):
+        return {"antigravity.google/conversation_id": conversation,
+                "antigravity.google/root_conversation_id": root or conversation}
+
+    def wait(self, name, looks=3, each=None, **kw):
+        """Run the waiting command for at most LOOKS looks; None when it would still be waiting."""
+        class Enough(Exception):
+            pass
+        done = []
+
+        def sleep(_seconds):
+            done.append(1)
+            if each:
+                each(len(done))
+            if len(done) >= looks:
+                raise Enough
+        try:
+            return mailbox.wait_in_background(name, box=self.box, sleep=sleep, **kw)
+        except Enough:
+            return None
+
+    def test_its_session_is_named_for_the_host_and_keeps_its_name_and_mail(self):
+        first = self.server()
+        self.assertEqual(first.session.name, "antigravity-skyrim")
+        first.call("sessions", {}, self.meta(self.ONE))
+        first.close()
+        self.alice.send("antigravity-skyrim", "while it was closed")
+        other = self.server()
+        other.call("sessions", {}, self.meta(self.TWO))
+        self.assertNotEqual(other.session.name, "antigravity-skyrim")
+        again = self.server()
+        self.assertIn("while it was closed", again.call("read", {}, self.meta(self.ONE)))
+        self.assertEqual(again.session.name, "antigravity-skyrim")
+
+    def test_a_subagents_call_belongs_to_the_conversation_that_started_it(self):
+        server = self.server()
+        server.call("sessions", {}, self.meta(self.ONE))
+        name = server.session.name
+        server.call("sessions", {}, self.meta(self.TWO, root=self.ONE))
+        self.assertEqual((server.session.name, self.box.record(name)["session_id"]), (name, self.ONE))
+
+    def test_another_conversation_in_the_same_window_gets_its_own_name(self):
+        server = self.server()
+        server.call("sessions", {}, self.meta(self.ONE))
+        self.alice.send(server.session.name, "for the first one")
+        answer = server.call("read", {}, self.meta(self.TWO))
+        self.assertNotIn("for the first one", answer)
+        self.assertNotEqual(server.session.name, "antigravity-skyrim")
+
+    def test_a_call_that_names_no_usable_conversation_changes_nothing(self):
+        server = self.server()
+        for meta in (None, {}, {"antigravity.google/conversation_id": 7}, {"antigravity.google/conversation_id": "x y"}):
+            server.call("sessions", {}, meta)
+            self.assertIsNone(self.box.record(server.session.name)["session_id"])
+
+    def test_the_agent_is_told_how_to_wait_for_mail_until_it_does(self):
+        server = self.server()
+        for tool, args in (("read", {}), ("sessions", {}), ("send", {"to": "claude-skyrim", "text": "hi"}),
+                           ("join", {"about": "a review"})):
+            answer = server.call(tool, args, self.meta(self.ONE))
+            self.assertIn("wait-as antigravity-skyrim", answer, tool)
+            self.assertIn("run_command", answer)
+        with mailbox.locking.exclusive(self.box._dir("wake") / "antigravity-skyrim.waiter", wait=0):
+            self.assertNotIn("wait-as", server.call("sessions", {}, self.meta(self.ONE)))
+        mailbox.set_wake(False, self.base)
+        self.assertNotIn("wait-as", server.call("sessions", {}, self.meta(self.ONE)))
+
+    def test_no_other_host_is_told_to_wait_that_way(self):
+        for client in ("claude-code", "codex-mcp-client", "opencode"):
+            server = mailbox.Server(self.box, "x4", "C:/x4")
+            with mock.patch.object(mailbox._Waker, "start"):
+                server.on_initialize({"clientInfo": {"name": client}})
+            self.addCleanup(server.close)
+            self.assertNotIn("wait-as", server.call("sessions", {}, None))
+
+    def test_the_waiting_command_ends_with_the_wake_line_when_mail_comes(self):
+        server = self.server()
+        name = server.session.name
+        line = self.wait(name, each=lambda look: look == 2 and self.alice.send(name, "secret text"))
+        self.assertIn("unread mail is waiting", line)
+        self.assertNotIn("secret text", line)
+        self.assertNotIn("claude-skyrim", line)
+        self.assertIsNone(self.wait(name))                                           # once for one batch of mail
+
+    def test_it_does_not_end_for_mail_the_session_may_be_reading_in_its_turn(self):
+        server = self.server()
+        name = server.session.name
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            server.call("sessions", {}, self.meta(self.ONE))
+            self.alice.send(name, "hello")
+            self.assertIsNone(self.wait(name))
+            old = time.time() - 61
+            os.utime(self.base / "active" / self.ONE, (old, old))
+            self.assertIn("unread mail", self.wait(name))
+
+    def test_old_mail_that_already_woke_the_session_does_not_cut_a_working_turn_short(self):
+        server = self.server()
+        name = server.session.name
+        self.alice.send(name, "left unread")
+        path = next((self.base / "inbox" / name).glob("*.json"))
+        path.rename(path.with_name("{:020d}{}".format(time.time_ns() - 3600 * 10 ** 9, path.name[20:])))
+        self.assertIn("unread mail", self.wait(name))
+        with mock.patch.object(mailbox, "CODEX_QUIET_S", 60):
+            server.call("sessions", {}, self.meta(self.ONE))
+            self.alice.send(name, "new")
+            self.assertIsNone(self.wait(name))
+
+    def test_switching_waking_off_keeps_it_waiting_quietly_and_on_again_wakes(self):
+        """Ending would start a turn: the opposite of what the user asked for."""
+        name = self.server().session.name
+        mailbox.set_wake(False, self.base)
+        self.alice.send(name, "hello")
+        self.assertIsNone(self.wait(name))
+        self.assertIn("unread mail", self.wait(name, each=lambda look: look == 1 and mailbox.set_wake(True, self.base)))
+
+    def test_the_wake_limits_hold(self):
+        name = self.server().session.name
+        for _ in range(mailbox.WAKE_CAP):
+            self.box.record_wake(name, [])
+        self.alice.send(name, "one more")
+        self.assertIsNone(self.wait(name))
+
+    def test_it_ends_when_the_session_has_closed_or_moved_to_another_name(self):
+        server = self.server()
+        name = server.session.name
+        self.assertIn("nothing to do", self.wait(name, looks=9, each=lambda look: look == 2 and server.close()))
+        self.assertIn("nothing to do", self.wait("never-joined"))
+
+    def test_a_second_waiting_command_says_so_and_leaves_the_first_alone(self):
+        name = self.server().session.name
+        with mailbox.locking.exclusive(self.box._dir("wake") / (name + ".waiter"), wait=0):
+            self.assertIn("already waiting", self.wait(name, lock_wait=0))
+
+    def test_a_sender_is_told_whether_the_session_waits(self):
+        name = self.server().session.name
+        self.assertIn("cannot be woken", self.alice.send(name, "hello"))
+        with mailbox.locking.exclusive(self.box._dir("wake") / (name + ".waiter"), wait=0):
+            self.assertIn("should be woken", self.alice.send(name, "hello"))
+
+    def test_the_command_runs_as_written_from_a_folder_with_spaces(self):
+        name = self.server().session.name
+        command = mailbox.wait_command(name, python=sys.executable, script="C:/GOG Games/it's here/mailbox.py")
+        if os.name == "nt":
+            self.assertEqual(command, "& '{}' -B 'C:/GOG Games/it''s here/mailbox.py' wait-as {}".format(
+                sys.executable, name))
+        self.alice.send(name, "hello")
+        real = mailbox.wait_command(name)
+        shell = ["powershell.exe", "-NoProfile", "-Command", real] if os.name == "nt" else ["sh", "-c", real]
+        done = subprocess.run(shell, env=dict(os.environ, MODDING_HARNESS_MAILBOX_DIR=str(self.base)), timeout=60,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              creationflags=0x08000000 if os.name == "nt" else 0)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("unread mail is waiting", done.stdout)
 
 
 class CodexSessionLogs(StoreCase):

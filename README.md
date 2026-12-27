@@ -322,7 +322,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   sent and not yet read, so the sender does not tell anyone the receiver has been told.
 - **A session with mail is told on its next turn.** The per-prompt charter hook (`charter.py prompt`) adds one line,
   `MAILBOX: 2 unread messages for you (...) from codex-souls`. It finds its own session by the host's id for the
-  conversation (Claude Code's session id; Codex's thread id, which Codex sends with every tool call), else by the
+  conversation (Claude Code's session id; Codex's thread id and Antigravity's conversation id, which come with every tool call), else by the
   host process it shares with the server. Codex's background server runs every conversation's mailbox server
   under one process (measured, Codex 0.179 with the 0.180 daemon), so a Codex session recorded under another
   conversation is never matched by process. Codex conversations whose id is not known yet (see waking, below) are
@@ -368,6 +368,14 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
     says it comes from the mailbox, not from the user, and that mail cannot approve anything. A wake queued while
     the conversation is busy runs after the current turn, and may run before your own next prompt.
+  - Antigravity: the agent waits for its own mail. While nothing waits, the mailbox's answers end with a command
+    (`mailbox.py wait-as <name>`) for the agent to start with `run_command` in the background. It ends when mail comes,
+    and the end of a background command starts a turn in an idle conversation (measured, CLI 1.6.4); the `read` in that
+    turn asks for the command again. It ends for nothing else while the session runs under that name, since every
+    ending starts a turn: with waking off or a limit reached it goes on waiting. A session is left alone for 60 seconds
+    after its last mailbox call. Not used: a `Stop` hook that waits, because what the user types meanwhile is held
+    back until it ends (measured). An interactive window has no MCP tools during its first turn (measured), so it
+    joins as a session at once but can be woken only after a later turn has used the mailbox.
   - Limits: one wake per batch of unread mail; at most 5 per session per 10 minutes and 20 per 24 hours, so two
     agents answering each other stop being woken (their mail then waits for the next turn); nobody is woken while
     all of the new mail is younger than 10 seconds; mail marked as sent to an earlier holder of the name wakes
@@ -424,7 +432,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     along (the answer says so if a message could not be moved); the old name's record points to the new one for as
     long as that membership holds it. A name a session chose, also by calling `join` with the name it already has,
     is not swapped for another.
-  - **One Codex server, another conversation.** When Codex changes thread on a running server, the server moves to
+  - **One server, another conversation.** When Codex or Antigravity changes conversation on a running server, the server moves to
     the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
     with its mail. If no name can be taken at that moment the tool call is refused and nothing is read or sent;
     the next call tries again.
@@ -438,7 +446,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     The mail is kept for the conversation that returns to that name. A different session that takes the name with
     `join` reads it marked as sent to an earlier session under that name ("background only, not a request to
     you"), and the MAILBOX line says how many.
-  - **Not covered.** A host that names no conversation (OpenCode, Antigravity, Codex before its conversation is
+  - **Not covered.** A host that names no conversation (OpenCode, and Codex and Antigravity before their conversation is
     known) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
     shown unmarked.
 - **Records lapse.** A stopped session's record is deleted 30 days after it last joined or stopped (a process that

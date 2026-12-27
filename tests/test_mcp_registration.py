@@ -106,6 +106,58 @@ class Claude(Base):
         self.assertEqual(backups[0].read_text(), '{"mcpServers": {}}')
 
 
+class Antigravity(Base):
+    FILE = ".agents/mcp_config.json"
+
+    def servers(self):
+        return json.loads((self.root / self.FILE).read_text(encoding="utf-8"))["mcpServers"]
+
+    def test_the_server_is_added_beside_the_others_and_nothing_else_is_touched(self):
+        (self.root / ".agents").mkdir()
+        (self.root / self.FILE).write_text(json.dumps({"mcpServers": {"housecarl": {"command": "x"}}, "other": 1}))
+        changed = self.add("antigravity")
+        self.assertEqual(changed, [str(self.root / self.FILE)])
+        self.assertEqual(self.servers(), {"housecarl": {"command": "x"},
+                                          "agent-mailbox": {"command": CMD, "args": ARGS}})
+        self.assertEqual(json.loads((self.root / self.FILE).read_text())["other"], 1)
+        self.assertEqual([p.name for p in self.root.iterdir()], [".agents"])
+        self.assertEqual(reg.check(self.root, "antigravity", "agent-mailbox", CMD, ARGS), "ok")
+
+    def test_adding_twice_changes_nothing_and_a_new_interpreter_updates_its_own_entry(self):
+        self.assertEqual(reg.check(self.root, "antigravity", "agent-mailbox", CMD, ARGS, self.state), "missing")
+        self.add("antigravity")
+        self.assertEqual(self.add("antigravity"), [])
+        self.assertEqual(reg.check(self.root, "antigravity", "agent-mailbox", "new", ARGS, self.state), "outdated")
+        reg.add(self.root, "antigravity", "agent-mailbox", "new", ARGS, self.state)
+        self.assertEqual(self.servers()["agent-mailbox"]["command"], "new")
+
+    def test_an_entry_or_a_file_it_did_not_write_is_refused_and_left_alone(self):
+        (self.root / ".agents").mkdir()
+        for text in (json.dumps({"mcpServers": {"agent-mailbox": {"command": "other"}}}), "{ // a comment\n}",
+                     '{"mcpServers": []}'):
+            with self.subTest(text):
+                (self.root / self.FILE).write_text(text)
+                for act in (self.add, self.remove):
+                    with self.assertRaises(reg.Refused):
+                        act("antigravity")
+                self.assertEqual((self.root / self.FILE).read_text(), text)
+
+    def test_removal_restores_the_original_bytes_or_takes_out_only_this_entry(self):
+        (self.root / ".agents").mkdir()
+        original = b'{\r\n    "mcpServers": {"housecarl": {"command": "x"}}\r\n}\r\n'
+        (self.root / self.FILE).write_bytes(original)
+        self.add("antigravity")
+        self.assertEqual(self.remove("antigravity"), [str(self.root / self.FILE)])
+        self.assertEqual((self.root / self.FILE).read_bytes(), original)
+        self.add("antigravity")
+        data = json.loads((self.root / self.FILE).read_text())
+        data["mcpServers"]["later"] = {"command": "y"}
+        (self.root / self.FILE).write_text(json.dumps(data))
+        self.remove("antigravity")
+        self.assertEqual(sorted(self.servers()), ["housecarl", "later"])
+        self.assertEqual(self.remove("antigravity"), [])
+
+
 class Codex(Base):
     def config(self):
         return (self.root / ".codex/config.toml").read_text(encoding="utf-8")

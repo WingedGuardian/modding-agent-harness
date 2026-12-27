@@ -44,6 +44,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -672,6 +673,9 @@ class Mailbox:
             if ended > WAIT_MAX_S:
                 return "its last turn ended over {} hours ago, and it no longer waits for mail".format(
                     WAIT_MAX_S // 3600)
+        elif host == "antigravity":
+            if not self.waiting(name):
+                return "its agent has not started the command that waits for its mail"
         else:
             return "the mailbox has no way to wake a session of host {}".format(json.dumps(host, ensure_ascii=False))
         switch = wake_switch({}, self.base)                 # the file only: this process's environment is not its
@@ -682,6 +686,19 @@ class Mailbox:
         except OSError:
             return "its wake history cannot be read"
         return "it reached the limit of wakes for now" if self._capped(times, time.time()) else ""
+
+    def waiting(self, name) -> bool:
+        """True when a process waits to wake the session NAME (`wait_for_mail`, `wait_in_background`)."""
+        path = self.base / "wake" / (name + ".waiter")
+        if not path.exists():
+            return False
+        try:
+            with locking.exclusive(path, wait=0):
+                return False
+        except TimeoutError:
+            return True
+        except OSError:
+            return False
 
     def wake_condition(self, name) -> str:
         """What a wakeable session's waking still depends on and only that session can tell, or ""."""
@@ -962,8 +979,8 @@ class Mailbox:
             host = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
             if sid and session_id and sid == session_id:
                 rank = -1                                   # the host's own session id: the surest match
-            elif sid and session_id and rec.get("host") == "codex":
-                continue                                    # another conversation under the same Codex process
+            elif sid and session_id and rec.get("host") in MANY_PER_PROCESS:
+                continue                                    # another conversation under the same host process
             else:                                           # by host process (also after /clear gave a new id)
                 rank = order.get((host.get("pid"), host.get("start"))) if host.get("pid") else None
             if rank is None or not self.unread(name) or not self.live(name):
@@ -1009,7 +1026,7 @@ class Mailbox:
             proc = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
             if sid and session_id and sid == session_id:
                 rank = -1
-            elif sid and session_id and rec.get("host") == "codex":
+            elif sid and session_id and rec.get("host") in MANY_PER_PROCESS:
                 continue
             else:
                 key = (proc.get("pid"), proc.get("start"))
@@ -1320,6 +1337,50 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
         return 0, ""
 
 
+def wait_command(name, python=None, script=None) -> str:
+    """The shell command that runs `wait_in_background` for NAME: PowerShell on Windows (what Antigravity's
+    run_command uses there), else sh."""
+    words = [python or sys.executable, "-B", script or os.path.abspath(__file__), "wait-as", name]
+    if os.name != "nt":
+        return shlex.join(words)
+    quote = lambda word: "'{}'".format(word.replace("'", "''"))                                      # noqa: E731
+    return "& {} -B {} wait-as {}".format(quote(words[0]), quote(words[2]), words[4])
+
+
+def wait_in_background(name, box=None, poll=WAKE_POLL_S, sleep=time.sleep, environ=None, lock_wait=2.0) -> str:
+    """What an agent runs as a background command of its own where the end of such a command starts a turn
+    (Antigravity; measured, CLI 1.6.4). Returns the line to print when the session NAME has mail to be woken for.
+    Every ending starts a turn, so it ends for nothing else as long as the session lives: with waking off, at a wake
+    limit or while the session works, it goes on waiting. It ends too when the session closed or left the name, and
+    at once when another such command already waits (LOCK_WAIT outlasts a sender's look at the lock)."""
+    over = "MAILBOX: this session no longer runs as {}, so the command that waited for its mail ended: nothing to do."
+    box = box or Mailbox()
+    check_name(name)
+    if not box.live(name):
+        return over.format(name)
+    token, gone = (box.record(name) or {}).get("token"), 0
+    try:
+        with locking.exclusive(box._dir("wake") / (name + ".waiter"), wait=lock_wait):
+            while True:
+                gone = 0 if box.live(name) else gone + 1
+                if gone >= 2:                               # twice running: one failed look is not an ended session
+                    return over.format(name)
+                if not gone and (box.base / "pending" / name).exists() and wake_enabled(environ, box.base):
+                    record, now = box.record(name), time.time()
+                    if record is not None and record.get("token") != token:
+                        return over.format(name)            # another session holds the name now
+                    active = box.active_at((record or {}).get("session_id"), now)
+                    working = active is not None and now - active < CODEX_QUIET_S
+                    due = box.due_since(name, now, environ, token)
+                    if due and (not working or now - due[0] >= CODEX_HOLD_MAX_S):
+                        line = box.claim_wake(name, environ=environ, token=token)
+                        if line:
+                            return line
+                sleep(poll)
+    except TimeoutError:
+        return "MAILBOX: another command is already waiting for the mail of {}: nothing to do.".format(name)
+
+
 def codex_program(host):
     """The Codex program to queue a wake with: the one hosting this session, when it is Codex. It is there whatever
     PATH says, and nothing is searched: a PATH search on Windows also looks in the current folder, and an npm
@@ -1564,11 +1625,17 @@ TOOLS = [
 # reaches an idle session at once and is addressed by the session's title; mail reaches an idle session only where
 # it can be woken, under a name that says little. So `send` between two running sessions of one of these hosts is
 # refused unless the sender says it cannot be done.
+# Hosts of which one process can run several conversations: there a process never identifies a session whose
+# conversation is known to be another one.
+MANY_PER_PROCESS = ("codex", "antigravity")
+# Where Antigravity names the conversation in a tool call's `_meta` (measured, CLI 1.6.4). The root one comes first: a
+# subagent's call belongs to the conversation that started it.
+ANTIGRAVITY_IDS = ("antigravity.google/root_conversation_id", "antigravity.google/conversation_id")
 NATIVE_MESSAGING = {"claude": ("ListAgents, then SendMessage",
                                "ListAgents lists this computer's Claude Code sessions by title")}
 
 _HOSTS = {"claude-code": "claude", "codex-mcp-client": "codex", "codex": "codex", "opencode": "opencode",
-          "antigravity": "antigravity"}
+          "antigravity": "antigravity", "antigravity-client": "antigravity"}     # the second: measured, CLI 1.6.4
 
 
 def host_name(client_info) -> str:
@@ -1785,6 +1852,9 @@ class Server:
             self._gather_names()
             return
         meta = meta if isinstance(meta, dict) else {}
+        if self.host == "antigravity":
+            self._note_antigravity(meta)
+            return
         turn = meta.get("x-codex-turn-metadata")
         turn = turn if isinstance(turn, dict) else None
         if self.host != "codex" and turn is None:
@@ -1821,6 +1891,35 @@ class Server:
         self._gather_names()
         self._start_waker()
 
+    def _note_antigravity(self, meta) -> None:
+        """The conversation this Antigravity tool call belongs to, and that it is working now. Raises only Refused:
+        see `_note_conversation`."""
+        thread = next((meta[key] for key in ANTIGRAVITY_IDS
+                       if isinstance(meta.get(key), str) and _THREAD_RE.match(meta[key])), None)
+        known = self.session._meta.get("session_id")
+        if thread and known and thread != known:
+            self._serve_another_conversation(thread)
+        elif thread and not known:
+            try:
+                self.session.set_session_id(thread)
+                self._take_back, self._take_back_tries, self._gather = thread, 0, True
+            except (OSError, ValueError):                    # the tool call still answers; the next one tries again
+                pass
+        if self._take_back:
+            self._take_back_name()
+        self._gather_names()
+        self.box.mark_active(thread)                         # its waiting command leaves it alone meanwhile
+
+    def _how_to_wait(self) -> str:
+        """What an Antigravity agent is told while nothing waits for its mail, else "". The host offers no other way
+        to wake an idle conversation: a turn-end hook that waits keeps the user from typing (measured, CLI 1.6.4)."""
+        if self.host != "antigravity" or not wake_enabled(base=self.box.base) or self.box.waiting(self.session.name):
+            return ""
+        return ("\nMail cannot wake this session yet. To be woken when mail arrives, start this command once with "
+                "run_command in the background (WaitMsBeforeAsync 500), do not wait for it and do not check on it; it "
+                "ends by itself when mail comes, and this line then tells you to start it again:\n{}".format(
+                    wait_command(self.session.name)))
+
     def _gather_names(self) -> None:
         """Move over the mail of names this conversation left behind, until none is left to move."""
         if self._gather:
@@ -1836,15 +1935,15 @@ class Server:
         self._notice = "{} {}".format(self._notice, text).strip()    # a second change in one call adds to the first
 
     def _serve_another_conversation(self, thread) -> None:
-        """Codex changed thread on this server. The name it held stays the first conversation's, with its mail and
-        its membership; this server moves to the new conversation's own name: the one it returns to, else a new
-        one. When no name can be taken just now the tool call is refused: answering it would read or send as the
-        first conversation. The next call tries again."""
+        """The host (Codex, Antigravity) changed conversation on this server. The name it held stays the first
+        conversation's, with its mail and its membership; this server moves to the new conversation's own name: the
+        one it returns to, else a new one. When no name can be taken just now the tool call is refused: answering it
+        would read or send as the first conversation. The next call tries again."""
         was = self.session.name
         meta = dict(self.session._meta, session_id=thread, about="")
         for attempt in range(10):
-            earlier = self.box.name_of("codex", thread)
-            name = earlier or self.box.free_name("codex", self.label)
+            earlier = self.box.name_of(self.host, thread)
+            name = earlier or self.box.free_name(self.host, self.label)
             if attempt == 9 and not earlier:               # every plain name went to someone else in between
                 name = "{}-{}".format(name[:39].strip("-"), uuid.uuid4().hex[:8])
             try:
@@ -1864,12 +1963,12 @@ class Server:
     def _names_before(self, thread) -> list:
         """[(name, live)] of this conversation's names that it would return to before the one held now; None when
         the held one is not among them just now (its record cannot be read)."""
-        rows = self.box.conversation("codex", thread)
+        rows = self.box.conversation(self.host, thread)
         names = [name for name, _ in rows]
         return rows[:names.index(self.session.name)] if self.session.name in names else None
 
     def _take_back_name(self) -> None:
-        """This Codex conversation has a name it returns to before the one this server holds (it started under a
+        """This conversation has a name it returns to before the one this server holds (it started under a
         stand-in, or its first name was held when the thread changed): hold that name again, with its mail. Tried
         again on later calls while that name is held (another process looking at it for a moment reads as held);
         after TAKE_BACK_TRIES the next such name that nobody holds is taken, and if there is none the session is
@@ -1942,7 +2041,7 @@ class Server:
         except BaseException:
             self._notice = "{} {}".format(notice, self._notice).strip()     # not said yet: with the next answer
             raise
-        return "{}\n{}".format(notice, answer) if notice else answer
+        return ("{}\n{}".format(notice, answer) if notice else answer) + self._how_to_wait()
 
     def _answer(self, tool, args) -> str:
         if tool == "read":
@@ -2066,6 +2165,9 @@ def main(argv=None) -> int:
     w = sub.add_parser("wait", help="read a turn-end hook's JSON on stdin; when this session has mail to be woken for, "
                                     "print the MAILBOX line and exit {}".format(WAKE_EXIT))
     w.add_argument("--max-seconds", type=float, default=WAIT_MAX_S, help="give up after this long (exit 0)")
+    a = sub.add_parser("wait-as", help="wait until the session NAME has mail to be woken for, then print the MAILBOX "
+                                       "line; for an agent whose host starts a turn when its background command ends")
+    a.add_argument("name")
     k = sub.add_parser("wake", help="turn waking idle sessions on or off for this computer, or say which it is")
     k.add_argument("state", choices=("on", "off", "status"))
     sub.add_parser("status", help="list sessions and unread counts")
@@ -2082,6 +2184,13 @@ def main(argv=None) -> int:
         if line:
             sys.stdout.buffer.write((line + "\n").encode("utf-8", "replace"))
         return code
+    if args.command == "wait-as":
+        try:
+            line = wait_in_background(args.name)
+        except (Refused, OSError) as error:                 # it ends all the same: say why instead of a traceback
+            line = "MAILBOX: the command that waits for mail stopped: {}".format(one_line(error))
+        sys.stdout.buffer.write((line + "\n").encode("utf-8", "replace"))
+        return 0
     if args.command == "wake":
         if args.state == "on" and not at_a_terminal():      # switching it back on is the user's decision
             print("waking was not switched on: `wake on` is the user's to run, in their own terminal (on Windows: "
