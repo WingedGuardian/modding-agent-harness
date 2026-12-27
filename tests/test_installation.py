@@ -71,6 +71,91 @@ class FilesInUse(unittest.TestCase):
             finally:
                 close()
 
+    class Killed(BaseException):
+        pass
+
+    def killed_between_the_moves(self, work):
+        """Run WORK until the old file is out of the way, then stop as a killed process would: nothing is put back."""
+        real, moves = os.rename, []
+
+        def rename(source, target):
+            if moves:
+                raise self.Killed
+            if Path(target).parent.name == "in-use":
+                moves.append(source)
+            return real(source, target)
+        with mock.patch.object(os, "rename", rename), self.assertRaises(self.Killed):
+            work()
+
+    def test_an_update_killed_while_the_old_file_was_out_of_the_way_can_be_rolled_back(self):
+        for stopped in ("update", "rollback"):
+            with self.subTest(stopped), tempfile.TemporaryDirectory() as folder:
+                root, _, bundle, sha = self.prepare(
+                    Path(folder), old={"a.txt": b"a old", "owned.txt": b"old"}, new={"a.txt": b"a new", "owned.txt": b"new"})
+                target, journals = root / "owned.txt", root / ".modding-agent-harness/upgrades"
+                close = running(target)
+                try:
+                    if stopped == "update":
+                        self.killed_between_the_moves(lambda: installation.apply(root, bundle, sha, quiescent=True, reserve=0))
+                    else:
+                        installation.apply(root, bundle, sha, quiescent=True, reserve=0)
+                        again = running(target)
+                        try:
+                            self.killed_between_the_moves(
+                                lambda: installation.rollback(root, next(journals.glob("*/plan.json")).parent.name, quiescent=True))
+                        finally:
+                            again()
+                    self.assertFalse(target.exists())
+                    installation.rollback(root, next(journals.glob("*/plan.json")).parent.name, quiescent=True)
+                    self.assertEqual((target.read_bytes(), (root / "a.txt").read_bytes()), (b"old", b"a old"))
+                finally:
+                    close()
+
+    def test_a_file_the_user_removed_after_the_update_still_refuses_the_rollback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, _, bundle, sha = self.prepare(Path(folder))
+            close = running(root / "owned.txt")
+            try:
+                result = installation.apply(root, bundle, sha, quiescent=True, reserve=0)
+            finally:
+                close()
+            (root / "owned.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "foreign or changed"):
+                installation.rollback(root, result["operation"], quiescent=True)
+
+    def test_a_read_only_file_and_a_folder_are_never_moved_out_of_the_way(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            write(base, {"target": b"old", "part": b"new", "dir/kept": b"x"})
+            (base / "target").chmod(0o444)
+            try:
+                for name in ("target", "dir"):
+                    with self.assertRaises(PermissionError):
+                        durable.replace(base / "part", base / name, base / "aside")
+                self.assertEqual((base / "target").read_bytes(), b"old")
+                self.assertTrue((base / "dir/kept").is_file())
+                self.assertFalse((base / "aside").exists())
+            finally:
+                (base / "target").chmod(0o644)
+
+    def test_when_the_old_file_cannot_be_put_back_either_the_error_says_where_it_is(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            write(base, {"target": b"old", "part": b"new"})
+            close, real, moves = running(base / "target"), os.rename, []
+
+            def rename(source, target):
+                moves.append(source)
+                if len(moves) > 1:
+                    raise PermissionError("taken")
+                return real(source, target)
+            try:
+                with mock.patch.object(os, "rename", rename), mock.patch.object(durable.time, "sleep"), \
+                        self.assertRaisesRegex(OSError, "is missing now; its old content is"):
+                    durable.replace(base / "part", base / "target", base / "aside")
+            finally:
+                close()
+
     def test_when_the_new_file_cannot_take_the_place_the_old_one_is_put_back(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
