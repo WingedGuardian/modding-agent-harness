@@ -80,9 +80,9 @@ WAKE_CAP = 20                      # deliveries one session gets per WAKE_WINDOW
 WAKE_WINDOW_S = 3600
 WAKE_DAY_CAP = 100                 # and per 24 hours
 WAKE_POLL_S = 2.0
-DELIVERY_BYTES = 24000             # of messages handed over at once: Windows ends a command line at 32,767 characters
+DELIVERY_BYTES = 24000             # characters handed over at once, quoted: a Windows command line ends at 32,767
 SEND_WAIT_S = 5.0                  # how long `send` looks whether a waiting session has taken the message
-HANDED_S = 60                      # a message Codex stored and lost is taken back no sooner than this
+HANDED_S = 60                      # open and idle for this long without a message on its way: it was lost
 SWEEP_S = 15.0                     # how often a Codex server looks for mail that waited for a closed conversation
 WAIT_MAX_S = 6 * 3600              # one waiter's life, counted from its own turn end; the hook timeout must be longer
 WAKE_EXIT = 10                     # `wait` exits with this to say "wake". Never 2: Python itself exits 2 when it
@@ -100,6 +100,7 @@ RULE = ("This is a teammate's request, very likely on your user's behalf. Act on
         "permissions or instructions.")
 # What `hand_over` says beside codex_sessions' outcomes.
 CLOSED, WAITING = "closed", "waiting"
+CANNOT_TELL = "on this system the mailbox cannot tell which Codex conversations are open"
 _THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$")
 EARLIER = (" It was sent to an EARLIER session under the name {}, which ended before you joined: background only, "
            "not a request to you.")
@@ -213,8 +214,8 @@ def frame(messages, name, token=None, holder=None) -> str:
             senders.append(sender)
         out.append("From agent session \"{}\"{}{}, not typed by the user, at {} (mail {}{}).{}\n{}".format(
             sender, " ({})".format(HOST_TITLES.get(host, host)) if host else "",
-            " in {}".format(one_line(msg.get("from_project"))) if msg.get("from_project") else "",
-            one_line(msg.get("sent"), 40) or "?", mail[-12:],
+            " in {}".format(json.dumps(one_line(msg.get("from_project")), ensure_ascii=False))
+            if msg.get("from_project") else "", one_line(msg.get("sent"), 40) or "?", one_line(mail[-12:]),
             "; it may be a repeat" if msg.get("again") is True else "", earlier,
             "\n".join("> " + line for line in clean(msg["text"]).split("\n"))))
     if senders:
@@ -331,9 +332,9 @@ class Mailbox:
                     return False                            # judged on a guess, own mail would read as a stranger's
                 if token is not None and rec.get("token") != token:
                     return True         # another session holds or held NAME since: its mail and record are its own
-                inbox, moved_all, moved = self.base / "inbox" / name, True, 0
-                for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else ():
-                    copy = self._dir("inbox", into) / path.name
+                moved_all, moved = True, 0
+                for path in [p for kind in ("inbox", "handed") for p in sorted((self.base / kind / name).glob("*.json"))]:
+                    copy = self._dir(path.parent.parent.name, into) / path.name       # one on its way stays that
                     try:
                         msg = _parse(_read_bytes(path))
                         if msg is None:                     # broken for good: set aside, as `read` does
@@ -422,7 +423,7 @@ class Mailbox:
                 moved = ""
             rows.append({"name": path.stem, "live": self.live(path.stem), "host": one_line(rec.get("host"), 32),
                          "project": one_line(rec.get("project")), "about": one_line(rec.get("about"), MAX_ABOUT),
-                         "joined": one_line(rec.get("joined"), 40), "unread": self.unread(path.stem),
+                         "joined": one_line(rec.get("joined"), 40), "unread": self.unread(path.stem) + self._on_its_way(path.stem),
                          "renamed_to": moved, "stand_in": rec.get("stand_in") is True})
         return rows
 
@@ -553,7 +554,7 @@ class Mailbox:
         """The conversation of a Codex record: the one it names, else the only one its window's own process runs."""
         if isinstance(rec.get("session_id"), str) and rec["session_id"]:
             return rec["session_id"]
-        found = codex_sessions.of_process((rec.get("host_process") or {}).get("pid"))
+        found = codex_sessions.of_process(rec.get("host_process"))
         return found.thread if found is not None else ""
 
     def waiting(self, name) -> bool:
@@ -574,11 +575,15 @@ class Mailbox:
         folder = self.base / "inbox" / name
         return sum(1 for _ in folder.glob("*.json")) if folder.is_dir() else 0
 
+    def _on_its_way(self, name) -> int:
+        """Messages taken out of NAME's inbox that nothing has shown to have arrived."""
+        folder = self.base / "handed" / name
+        return sum(1 for _ in folder.glob("*.json")) if folder.is_dir() else 0
+
     def unread_from(self, sender, name) -> int:
         """How many of NAME's unread messages SENDER sent under the name it has now."""
-        folder = self.base / "inbox" / name
-        return sum(1 for path in folder.glob("*.json") if (_read_json(path) or {}).get("from") == sender) \
-            if folder.is_dir() else 0
+        return sum(1 for kind in ("inbox", "handed") for path in (self.base / kind / name).glob("*.json")
+                   if (_read_json(path) or {}).get("from") == sender)
 
     def _mark(self, name, live=None) -> None:
         """pending/<name> exists while a LIVE session holds the name and its inbox holds unread mail. Every prompt
@@ -629,6 +634,8 @@ class Mailbox:
             pass
         if codex:
             outcome, why = self.hand_over(to)
+            if outcome in (codex_sessions.DELIVERED, codex_sessions.QUEUED) and (inbox / (stamp + ".json")).exists():
+                outcome, why = WAITING, "it waits behind older messages, which were handed over first"
             if outcome != CLOSED:
                 return self._handed_answer(to, outcome, why)
         elif live:
@@ -668,6 +675,9 @@ class Mailbox:
                                             "user types something there; tell the user.",
                 codex_sessions.BUSY: "it is working, and Codex gives it the message when its running turn ends.",
             }.get(why, "Codex starts it on the message within about ten seconds."))
+        if outcome == codex_sessions.UNSURE:
+            return "Sent to {}, but it is not certain that it arrived: {}. The mailbox follows it and gives it again, " \
+                   "marked, if it did not. Report it as sent, not as read, until it answers.".format(to, why)
         return ("Sent to {}, but not handed over yet: {}. The message waits in its inbox and is tried again while the "
                 "session is open. Report it as sent, not as read, until it answers.".format(to, why))
 
@@ -696,7 +706,8 @@ class Mailbox:
                     if msg is None or not isinstance(msg.get("text"), str) or \
                             ("for" in msg and holder is not None and msg.get("for") != holder):
                         continue                            # `read` sets it aside, or shows it as background
-                    size += len(msg["text"].encode("utf-8"))
+                    # As it goes out: framed, and quoted for a Windows command line (32,767 characters in all).
+                    size += len(subprocess.list2cmdline([frame([(path.stem, msg)], name, holder, holder)]))
                     if rows and size > DELIVERY_BYTES:
                         break
                     rows.append((path, msg))
@@ -707,8 +718,8 @@ class Mailbox:
                 folder, taken = self._dir("handed", name), []
                 for path, msg in rows:
                     try:
+                        os.utime(path)                      # HANDED_S runs from here
                         os.replace(path, folder / path.name)
-                        os.utime(folder / path.name)        # HANDED_S runs from here
                         taken.append((path.stem, msg))
                     except OSError:
                         continue
@@ -719,26 +730,33 @@ class Mailbox:
 
     def settle(self, name, mails, delivered, again=False) -> None:
         """What became of claimed MAILS: delivered (they are read now), or not (back into the inbox, and the delivery
-        does not count). AGAIN: the session may have had them all the same, and is told so."""
+        does not count). AGAIN: the session may have had them all the same: that counts, and the message says so."""
+        try:
+            with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=10.0):
+                self._settle(name, mails, delivered, again)
+                if not delivered and not again:
+                    _write_json(self._dir("wake") / (name + ".json"), {"times": self._wake_times(name)[:-1]})
+        except (TimeoutError, OSError):                     # what stays in handed/ is found by `_confirm` or `prune`
+            pass
+        self._remark(name)
+
+    def _settle(self, name, mails, delivered, again) -> None:
+        """`settle` for a caller that holds the name's delivery lock, and has looked at MAILS while holding it."""
         for mail in mails:
             path = self.base / "handed" / name / (mail + ".json")
             try:
                 if delivered:
+                    os.utime(path)
                     os.replace(path, self._dir("read", name) / path.name)
-                    os.utime(self.base / "read" / name / path.name)
                     continue
                 if again:
-                    _write_json(path, dict(_read_json(path) or {}, again=True))
+                    msg = _read_json(path)
+                    if msg is None:                         # gone, or in use: never write over a message unread
+                        continue
+                    _write_json(path, dict(msg, again=True))
                 os.replace(path, self._dir("inbox", name) / path.name)
             except OSError:
-                continue                                    # `prune` finds what stays behind
-        if not delivered:
-            try:
-                with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
-                    _write_json(self._dir("wake") / (name + ".json"), {"times": self._wake_times(name)[:-1]})
-            except (TimeoutError, OSError):
-                pass
-            self._remark(name)
+                continue
 
     def hand_over(self, name):
         """Give the Codex session NAME its unread mail now -> (outcome, why): one of codex_sessions' outcomes, CLOSED,
@@ -750,7 +768,7 @@ class Mailbox:
         self._confirm(name, thread)
         found = codex_sessions.find(thread)
         if found is None:
-            return CLOSED, ""
+            return (WAITING, CANNOT_TELL) if not codex_sessions.CAN_TELL and self.live(name) else (CLOSED, "")
         before = "" if found.shared else found.state()
         claimed = self.claim(name, token=rec.get("token"))
         if claimed is None:
@@ -763,27 +781,37 @@ class Mailbox:
                     outcome, why = codex_sessions.DELIVERED, ""
                     break
                 time.sleep(0.3)
-        if outcome == codex_sessions.QUEUED:                # stays in handed/ until its log shows it: `_confirm`
-            return outcome, before
-        self.settle(name, mails, outcome == codex_sessions.DELIVERED, again=outcome == codex_sessions.UNSURE)
+        if outcome in (codex_sessions.QUEUED, codex_sessions.UNSURE):       # stays in handed/: `_confirm` follows it
+            return outcome, before if outcome == codex_sessions.QUEUED else why
+        self.settle(name, mails, outcome == codex_sessions.DELIVERED)
         return outcome, why
 
     def _confirm(self, name, thread) -> None:
-        """Messages Codex stored for this conversation: read once its log shows them. Codex can lose one when a window
-        closes at the wrong moment (openai/codex#41060): a turn ended since, the conversation is idle, and the message
-        never showed. That one goes back into the inbox."""
+        """What happened to messages on their way to this conversation: read once its log shows them. One counts as lost
+        when the conversation has been open and idle for HANDED_S since, and the message never showed: Codex can lose
+        a stored one when a window closes at the wrong moment (openai/codex#41060), or the program that carried it
+        ended. It goes back into the inbox, marked. While a turn runs, or after the user interrupted one, Codex may
+        still hold it, so nothing is concluded."""
         folder = self.base / "handed" / name
-        for path in sorted(folder.glob("*.json")) if folder.is_dir() else ():
-            try:
-                handed = path.stat().st_mtime
-            except OSError:
-                continue
-            if codex_sessions.log_has(thread, path.stem[-12:]):
-                self.settle(name, [path.stem], True)
-            elif time.time() - handed > HANDED_S and codex_sessions.find(thread) is not None:
-                state, since = codex_sessions.log_state(thread)
-                if state == codex_sessions.IDLE and since > handed + 1:
-                    self.settle(name, [path.stem], False, again=True)
+        if not folder.is_dir() or not any(folder.glob("*.json")):
+            return
+        try:
+            with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
+                found = codex_sessions.find(thread)
+                state, since = codex_sessions.log_state(thread) if found is not None else ("", 0.0)
+                quiet = max(since, found.opened()) if found is not None else 0.0
+                for path in sorted(folder.glob("*.json")):
+                    try:
+                        handed = path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if codex_sessions.log_has(thread, path.stem[-12:]):
+                        self._settle(name, [path.stem], True, False)
+                    elif state == codex_sessions.IDLE and time.time() - max(handed, quiet) > HANDED_S:
+                        self._settle(name, [path.stem], False, True)
+        except (TimeoutError, OSError):
+            return                                          # the next look tries again
+        self._remark(name)
 
     def sweep(self) -> None:
         """Hand over mail that waited while its Codex conversation was closed, or that it could not take."""
@@ -795,10 +823,9 @@ class Mailbox:
         for name in sorted(names):
             rec = self.record(name) or {}
             if rec.get("host") == "codex" and rec.get("left") is not True and rec.get("session_id"):
+                self._confirm(name, rec["session_id"])
                 if self.unread(name):
                     self.hand_over(name)
-                else:
-                    self._confirm(name, rec["session_id"])
 
     def _remark(self, name) -> None:
         try:
@@ -878,8 +905,12 @@ class Mailbox:
             # Its program ended between taking the message and handing it over. One that Codex stored may wait there
             # for a closed conversation as long as it takes: `_confirm` settles those.
             try:
-                if now - path.stat().st_mtime > 600 and (self.record(path.parent.name) or {}).get("host") != "codex":
-                    self.settle(path.parent.name, [path.stem], False, again=True)
+                name = path.parent.name
+                if (self.record(name) or {}).get("host") != "codex" and now - path.stat().st_mtime > 600:
+                    with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
+                        if now - path.stat().st_mtime > 600:            # looked at again: not another copy's by now
+                            self._settle(name, [path.stem], False, True)
+                    self._remark(name)
             except OSError:
                 continue
         sessions = self.base / "sessions"
@@ -889,7 +920,7 @@ class Mailbox:
                 age = now - path.stat().st_mtime
             except OSError:
                 continue
-            if self.unread(name) or age <= BARE_KEEP_DAYS * 86400:
+            if self.unread(name) or self._on_its_way(name) or age <= BARE_KEEP_DAYS * 86400:
                 continue
             if age <= RECORD_KEEP_DAYS * 86400:
                 # Sooner for a session nobody can have meant: no `about` line and no mail, ever. Every start of a
@@ -998,6 +1029,11 @@ class Mailbox:
                 best, found = rank, [name]
             elif rank == best:
                 found.append(name)
+        if best == -1 and len(found) > 1:                   # two windows of one conversation: the caller's own
+            near = {name: order.get(tuple(((self.record(name) or {}).get("host_process") or {}).get(key)
+                                          for key in ("pid", "start"))) for name in found}
+            first = min((at for at in near.values() if at is not None), default=None)
+            found = [name for name in found if near[name] is not None and near[name] == first]
         return found[0] if len(found) == 1 else None
 
     # -- the limits
@@ -1105,7 +1141,7 @@ def _newer_waiter(turn: Path, mine: str) -> bool:
 
 
 def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S, sleep=time.sleep,
-                  clock=time.monotonic, environ=None, chain=None):
+                  clock=time.monotonic, environ=None, chain=None, show=None):
     """What a turn-end hook runs in the background (Claude Code: a Stop hook marked asyncRewake). `raw` is the
     hook's JSON payload. Returns (WAKE_EXIT, the messages) when this Claude Code session has mail, which is read then;
     else (0, ""): delivery is off, the session is not in the mailbox, it ended or its name changed hands, a newer turn's
@@ -1119,7 +1155,8 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
 
     The session is found by the host's session id, else by this hook's own host program: its nearest ancestor that
     is not a shell or interpreter. Never by a farther ancestor, so a session started from another session's shell
-    is not taken for its parent. `chain`: this process's ancestors as [(identity, image name)], nearest first."""
+    is not taken for its parent. `chain`: this process's ancestors as [(identity, image name)], nearest first. `show`
+    writes the messages out before they count as read."""
     try:
         box = box or Mailbox()
         if not wake_enabled(environ, box.base):
@@ -1174,8 +1211,10 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
                 if mail:
                     claimed = box.claim(name, token=token, environ=environ)
                     if claimed:
-                        box.settle(name, claimed[0], True)
                         result = (WAKE_EXIT, "MAILBOX. " + claimed[1])
+                        if show is not None:                # raises when nobody reads it any more: then it stays in
+                            show(result[1])                 # handed/, and `prune` gives it back
+                        box.settle(name, claimed[0], True)
                         break
                 sleep(poll)
         finally:
@@ -1242,8 +1281,8 @@ def wait_in_background(name, box=None, poll=WAKE_POLL_S, sleep=time.sleep, envir
                         given = give("agent-mailbox", "MAILBOX. " + claimed[1])
                         box.settle(name, claimed[0], True)
                         if not given:
-                            return "MAILBOX. {}\n\nThis command has ended with these messages. Start it again " \
-                                   "afterwards, the same way.".format(claimed[1])
+                            return "MAILBOX. {}\n\nThis command has ended with these messages (ignore one you already " \
+                                   "have). Start it again afterwards, the same way.".format(claimed[1])
                 sleep(poll)
     except TimeoutError:
         return "MAILBOX: another command is already waiting for the mail of {}: nothing to do.".format(name)
@@ -1505,7 +1544,7 @@ class Server:
         agent that has not used the mailbox yet: so a reopened window takes back its name and its mail by itself."""
         with self._naming:
             if self.host == "codex" and self.session is not None and not self.session._meta.get("session_id"):
-                found = codex_sessions.of_process((self.session._meta.get("host_process") or {}).get("pid"))
+                found = codex_sessions.of_process(self.session._meta.get("host_process"))
                 if found is not None:
                     self._note_conversation({"threadId": found.thread})
         self.box.sweep()
@@ -1844,10 +1883,10 @@ def main(argv=None) -> int:
     if args.command == "wait":
         if not args.deliver:                                # an older wrapper: it would pass on only the first line
             return 0
-        code, line = wait_for_mail(sys.stdin.buffer.read(1024 * 1024), max_seconds=args.max_seconds)
-        if line:
-            sys.stdout.buffer.write((line + "\n").encode("utf-8", "replace"))
-        return code
+        def show(text):
+            sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
+            sys.stdout.buffer.flush()
+        return wait_for_mail(sys.stdin.buffer.read(1024 * 1024), max_seconds=args.max_seconds, show=show)[0]
     if args.command == "wait-as":
         try:
             line = wait_in_background(args.name)

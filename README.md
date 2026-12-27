@@ -345,13 +345,17 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     interactive window has no MCP tools in its first turn (measured, CLI 1.6.4), so it is reached from a later one on.
     Where `agentapi` fails, the command ends with the messages, which starts a turn too.
 - **The sender is told what happened:** delivered, handed over and when it starts, waiting and why, or closed with the
-  unread count. A closed session is never opened: its mail waits, and is handed over when it is open again.
+  unread count. A closed session is never opened: its mail waits, and is handed over when it is open again. (Codex's
+  shared server goes on running a conversation for about a minute after its window closed; a message in that minute is
+  worked on there.)
 - **`sessions` lists names, titles and what each session is doing** (idle, busy, interrupted, closed), and `send` takes
   a title as well as a name. A title that two open sessions share is refused with both named. Titles come from Claude
   Code's and Codex's own files; where those are missing the name works.
 - **Nothing is lost or repeated unsaid.** A message leaves the inbox before it is handed over and comes back when it was
-  not taken. When it is unclear whether the session had it, it comes again marked as a possible repeat. One that Codex
-  stored counts as read once the conversation's log shows it.
+  not taken. Until its arrival is known it counts as unread. For Codex the conversation's log decides: a message that it
+  does not show after the conversation was open and idle for a minute comes again, marked as a possible repeat. For
+  Claude Code a message counts as read once the turn-end hook has written it out; Claude Code confirms nothing beyond
+  that, so a window closed in that instant can still lose one.
 - **Limits:** 20 deliveries an hour and 100 a day to one session, so two agents cannot answer each other without end;
   past that, mail waits. The limits belong to the name.
 - **Off:** `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that every

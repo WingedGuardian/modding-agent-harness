@@ -83,9 +83,20 @@ class WhichConversationsAreOpen(CodexHome):
     def test_a_windows_own_process_names_its_conversation_and_the_shared_server_never_does(self):
         self.lock(ONE), self.lock(TWO)
         self.held_by({ONE: [10], TWO: [20]}, server=10)
-        self.assertEqual(codex.of_process(20).thread, TWO)
-        self.assertIsNone(codex.of_process(10))
+        with mock.patch.object(processes, "process_identity", lambda pid: {"pid": pid, "start": "ft:%d" % pid}):
+            self.assertEqual(codex.of_process({"pid": 20, "start": "ft:20"}).thread, TWO)
+            self.assertIsNone(codex.of_process({"pid": 20, "start": "ft:1"}))       # another program has its id now
+            self.assertIsNone(codex.of_process({"pid": 10, "start": "ft:10"}))
         self.assertIsNone(codex.of_process(None))
+
+    def test_a_word_that_belongs_to_an_option_is_not_a_command(self):
+        self.lock(ONE)
+        for args, window in ((["codex", "--profile", "review"], True), (["codex", "-c", "exec"], True),
+                             (["codex", "resume", ONE], True), (["codex", "please", "review"], True),
+                             (["codex", "--profile", "x", "exec", "a task"], False), (["codex", "--search", "e"], False)):
+            with self.subTest(args):
+                self.held_by({ONE: [20]}, args=args)
+                self.assertEqual(codex.find(ONE) is not None, window)
 
     def test_no_path_can_be_smuggled_in_as_a_conversation(self):
         self.held_by({"x": [20]})

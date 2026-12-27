@@ -35,7 +35,11 @@ else:
 THREAD_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 # Codex commands that show no window: nobody would see the turn, and `codex exec` loses messages queued to it when it
 # ends (openai/codex#41060).
-NOT_WINDOWS = {"mcp-server", "exec-server", "exec", "e", "review", "remote-control"}
+NOT_WINDOWS = {"app-server", "mcp-server", "exec-server", "exec", "e", "review", "remote-control"}
+# Its options that take a value of their own: `--profile review` is no `review` command.
+TAKE_A_VALUE = {"-c", "--config", "-p", "--profile", "-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval",
+                "-C", "--cd", "-i", "--image", "--add-dir", "--enable", "--disable", "--local-provider", "--remote"}
+CAN_TELL = sys.platform == "win32" or sys.platform.startswith("linux")      # who holds a file open: `holders`
 SERVER_TIMEOUT_S = 15              # one conversation with the server, start to end
 QUEUE_TIMEOUT_S = 30
 LOG_TAIL = 262144                  # bytes of a log read at a time, from its end
@@ -106,7 +110,7 @@ def server_pid():
         rec = json.loads((home() / "app-server-daemon" / "daemon.pid").read_text(encoding="utf-8"))
         now = processes.process_identity(rec["pid"])
         started = str(rec.get("processStartTime") or "")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
     if now is None or (now["start"].startswith("ft:") and started and now["start"] != "ft:" + started):
         return None
@@ -132,6 +136,12 @@ class Conversation:
     def state(self) -> str:
         return log_state(self.thread)[0]
 
+    def opened(self) -> float:
+        """When the window's own process started, in seconds since the epoch; 0 in the shared server, which stores no
+        message for later."""
+        age = None if self.shared else processes.process_age(processes.process_identity(self.pid))
+        return time.time() - age if age is not None else 0.0
+
 
 def find(thread):
     """The open conversation of that id, or None: closed, or shown in no window."""
@@ -145,9 +155,17 @@ def find(thread):
         if pid == server:
             return Conversation(thread, pid, True)
         args = processes.process_args(pid)
-        if program(pid) and args and not NOT_WINDOWS.intersection(args[1:]) and "app-server" not in args[1:]:
+        if program(pid) and args and _command(args) not in NOT_WINDOWS:
             return Conversation(thread, pid, False)
     return None
+
+
+def _command(args) -> str:
+    """The first word of a Codex command line that is no option: its command, or a prompt."""
+    for before, word in zip(args, args[1:]):
+        if not word.startswith("-") and before not in TAKE_A_VALUE:
+            return word
+    return ""
 
 
 def conversations() -> list:
@@ -157,10 +175,11 @@ def conversations() -> list:
     return [found for found in map(find, names) if found is not None]
 
 
-def of_process(pid):
+def of_process(process):
     """The one conversation a window's OWN process runs, or None. The shared server runs many: never answered there."""
-    if not pid:
-        return None
+    pid = process.get("pid") if isinstance(process, dict) else None
+    if not pid or processes.process_identity(pid) != {"pid": pid, "start": process.get("start")}:
+        return None                                         # ended: another program may have its id by now
     mine = [c for c in conversations() if c.pid == pid and not c.shared]
     return mine[0] if len(mine) == 1 else None
 
@@ -174,7 +193,7 @@ def titles() -> dict:
                 try:
                     row = json.loads(line)
                     found[row["id"]] = str(row.get("thread_name") or "")
-                except (ValueError, KeyError, TypeError, AttributeError):
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     continue
     except OSError:
         pass
@@ -231,7 +250,7 @@ def log_state(thread: str):
             state = _STARTED.get((row.get("payload") or {}).get("type"))
             if state:
                 return state, _seconds(row.get("timestamp"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         pass
     return "", 0.0
 
