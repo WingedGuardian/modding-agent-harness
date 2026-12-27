@@ -235,7 +235,7 @@ class MailboxNoticeTests(unittest.TestCase):
     """The per-prompt hook also says when this session has unread agent-mailbox messages (modding_harness.mailbox)."""
 
     def setUp(self):
-        from modding_harness import mailbox
+        from modding_harness import mailbox, processes
         self.mailbox = mailbox
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -244,7 +244,7 @@ class MailboxNoticeTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         box = mailbox.Mailbox()
         self.me = box.join("claude-skyrim", host="claude", project="w",
-                           host_process=mailbox.process_identity(os.getpid()))
+                           host_process=processes.process_identity(os.getpid()))
         self.other = box.join("codex-souls", host="codex", project="w")
         self.addCleanup(self.me.close)
         self.addCleanup(self.other.close)
