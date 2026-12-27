@@ -687,7 +687,7 @@ class Claiming(StoreCase):
             for _ in range(3):
                 claimed = self.box.claim("codex-souls")
                 if claimed:
-                    self.assertLess(len(subprocess.list2cmdline(["codex", claimed[1]])), 32000)
+                    self.assertLess(len(subprocess.list2cmdline(["codex", claimed[1].whole])), 32000)
                     self.box.settle("codex-souls", claimed[0], True)
             self.assertEqual(self.files("inbox"), [])
 
@@ -2561,9 +2561,9 @@ class SendingToCodex(StoreCase):
         self.assertIn("Delivered to codex-skyrim", answer)
         (thread, text), = self.codex.given
         self.assertEqual(thread, T1)
-        self.assertTrue(text.startswith("MAILBOX. Message from claude-skyrim (Claude Code) ["), text[:60])
+        self.assertTrue(text.startswith('MAILBOX. From agent session "claude-skyrim" (Claude Code)'), text[:60])
         self.assertIn("> Which one, A or B?", text)
-        self.assertIn('act on it now, answer "claude-skyrim"', text)
+        self.assertIn(mailbox.RULE.format(senders='"claude-skyrim"'), text)          # the words measured on Codex
         self.assertEqual(self.codex.parts[0], "Message from claude-skyrim (Claude Code):\n> Which one, A or B?")
         self.assertEqual((len(self.files("read")), self.files("inbox"), self.files("handed")), (1, [], []))
 
