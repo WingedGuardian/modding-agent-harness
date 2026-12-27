@@ -461,16 +461,17 @@ class Mailbox:
         return rows
 
     def address(self, to):
-        """(name, its record) of the session TO stands for: a name, or the title of one open session. The record was read
-        before anything asked whether its session runs. An open Codex conversation without a name gets one here, and
-        takes it over at its first mailbox call. Raises Refused."""
+        """(name, its record) of the session TO stands for: a name, or the title or conversation id of one open session.
+        The record was read before anything asked whether its session runs. An open Codex conversation without a name gets
+        one here, and takes it over at its first mailbox call. Raises Refused."""
         try:
             if self.record(check_name(to)) is not None:     # checked first: no file is opened for a name that is none
                 return self._where_it_went(to)
         except Refused:
             pass
         wanted = one_line(to, 200).casefold() if isinstance(to, str) else ""
-        found = [row for row in self.directory() if wanted and row["open"] and row["title"].casefold() == wanted]
+        found = [row for row in self.directory()             # a window without a title is listed by its conversation
+                 if wanted and row["open"] and wanted in (row["title"].casefold(), row["thread"].casefold())]
         if len(found) > 1:
             raise Refused("{} open sessions are called {}: {}. Nothing was sent; use a name that `sessions` lists"
                           .format(len(found), json.dumps(one_line(to, 80), ensure_ascii=False),

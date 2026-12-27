@@ -2825,6 +2825,14 @@ class AddressingByTitle(StoreCase):
         self.assertEqual(server.session.name, "codex-fresh-window")
         self.assertEqual(sum("Fresh window!" in line for line in self.listed()), 1)
 
+    def test_a_fresh_window_without_a_title_is_reached_by_the_conversation_id_it_is_listed_with(self):
+        self.codex.open[T1] = (True, "", "")
+        self.assertTrue(any(line.startswith(T1 + " - ") for line in self.listed()), self.listed())
+        self.assertIn("Delivered to codex-", self.alice.send(T1.upper(), "hello"))
+        self.assertEqual(self.codex.given[0][0], T1)
+        with self.assertRaises(mailbox.Refused):
+            self.alice.send(T2, "to a closed one")
+
     def test_a_message_to_a_name_the_session_has_left_follows_it(self):
         """A window that started its mailbox server before it was written to keeps the name it started with."""
         self.codex.open[T1] = (True, "idle", "Fresh window")
