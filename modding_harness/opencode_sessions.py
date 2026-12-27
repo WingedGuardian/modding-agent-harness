@@ -9,15 +9,18 @@ The plugin starts one `mailbox.py carry` for its window and talks to it in JSON 
     plugin -> {"active": session, "title": ..., "state": "idle"|"busy"}   a turn of this session started
     plugin -> {"session": session, "title": ..., "state": ...}            its title or state changed
     plugin -> {"gone": session}                                           it was deleted
-    carry  -> {"n": 1, "session": ..., "text": ...}                       give the session this
-    plugin -> {"ack": 1, "ok": true|false}                                it was taken, or not
+    carry  -> {"n": 1, "session": ..., "text": ..., "rule": ...}          give the session this; only the agent is to
+                                                                          see the rule
+    plugin -> {"ack": 1, "ok": true|false|null}                           it is in the session, or not, or not known
 
 The end of its input is the end of the window. While it runs, `<store>/hosts/<pid>.json` says which sessions are open,
-for `sessions` and for senders.
+for `sessions` and for senders. A window opened on an earlier session tells nobody which one before the first turn there
+(measured: no event, no argument), so its mail waits until then.
 """
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import threading
@@ -40,28 +43,31 @@ def _file(base, process) -> Path:
     return Path(base) / "hosts" / "{}.json".format(int(process["pid"]))
 
 
+def _runs(process) -> bool:
+    return processes.process_identity(process["pid"]) == process
+
+
 def open_sessions(base) -> dict:
-    """{session: {"title", "state", "process", "active"}} of the windows that run now. `active`: the one of its window
-    that was used last."""
+    """{session: {"title", "state", "process", "used"}} of the windows whose mail is carried now. `used`: when its last
+    turn started; a session that is open in two windows belongs to the one it was used in last."""
     found, folder = {}, Path(base) / "hosts"
     for path in folder.glob("*.json") if folder.is_dir() else ():
         try:
             rec = json.loads(path.read_text(encoding="utf-8"))
-            process = rec["process"]
-            if processes.process_identity(process["pid"]) != process:
+            if not (_runs(rec["process"]) and _runs(rec["carrier"])):
                 continue
             for sid, row in rec["sessions"].items():
-                if SESSION_RE.fullmatch(sid):
-                    found[sid] = {"title": str(row.get("title") or ""), "process": process,
-                                  "state": row.get("state") if row.get("state") in STATES else "",
-                                  "active": rec.get("active") == sid}
+                used = float(row["used"])
+                if SESSION_RE.fullmatch(sid) and used >= found.get(sid, {}).get("used", 0):
+                    found[sid] = {"title": str(row.get("title") or ""), "process": rec["process"], "used": used,
+                                  "state": row.get("state") if row.get("state") in STATES else ""}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue
     return found
 
 
 class Carrier:
-    """The mail of one window's sessions. GIVE(session, text) -> True: taken, False: not taken, None: not known."""
+    """The mail of one window's sessions. GIVE(session, mail) -> True: taken, False: not taken, None: not known."""
 
     def __init__(self, box, process, give):
         self.box, self.process, self.give = box, process, give
@@ -78,36 +84,35 @@ class Carrier:
         used = isinstance(sid, str) and SESSION_RE.fullmatch(sid)
         sid = sid if used else row.get("session")
         if used or isinstance(sid, str) and sid in self.sessions:
-            self.sessions[sid] = {"title": str(row.get("title") or "")[:200], "state": str(row.get("state") or "")}
+            self.sessions[sid] = {"title": str(row.get("title") or "")[:200], "state": str(row.get("state") or ""),
+                                  "used": time.time() if used else self.sessions[sid]["used"]}
             self.active = sid if used else self.active
 
     def _names(self) -> dict:
-        """{mailbox name: session}. A session that used the mailbox has names of its own, also ones it left mail under in
-        a window that is closed; the window's server without a session yet belongs to the one in use."""
-        names = {name: sid for sid in self.sessions for name, _ in self.box.conversation("opencode", sid)}
-        if self.active and self.active not in names.values() or self.active and not any(
-                self.box.live(name) for name, sid in names.items() if sid == self.active):
-            for row in self.box.sessions():
-                rec = self.box.record(row["name"]) or {}
-                if row["live"] and rec.get("host") == "opencode" and not rec.get("session_id") and \
-                        rec.get("host_process") == self.process:
-                    names[row["name"]] = self.active
-        return names
+        """{mailbox name: session} of the sessions that were used last in this window, not in another one: also names
+        a session left mail under in a window that is closed."""
+        found = open_sessions(self.box.base)
+        return {name: sid for sid in self.sessions if found.get(sid, {}).get("process", self.process) == self.process
+                for name, _ in self.box.conversation("opencode", sid)}
 
     def look(self) -> None:
         self._publish()
+        if self.active:
+            self.box.bind(self.process, self.active)
         names = self._names()
         for name in [name for name in self._held if name not in names]:
             self._release(name)
         for name, sid in sorted(names.items()):
             if name not in self._held and not self._hold(name):
                 continue                                    # another window shows the same session
+            if self.box._on_its_way(name):                  # nothing is between two looks: its bookkeeping failed, or
+                self.box.give_back(name)                    # the window that had it was closed
             if time.monotonic() - self._refused.get(name, -RETRY_S) < RETRY_S or not self.box.unread(name):
                 continue
             claimed = self.box.claim(name, token=(self.box.record(name) or {}).get("token"))
             if claimed is None:
                 continue
-            taken = self.give(sid, "MAILBOX. " + claimed[1])
+            taken = self.give(sid, claimed[1])
             self.box.settle(name, claimed[0], taken is True, again=taken is None)
             if taken is not True:
                 self._refused[name] = time.monotonic()
@@ -120,7 +125,6 @@ class Carrier:
         except (TimeoutError, OSError):
             return False
         self._held[name] = lock
-        self.box.give_back(name)
         return True
 
     def _release(self, name) -> None:
@@ -130,15 +134,26 @@ class Carrier:
             pass
 
     def _publish(self) -> None:
-        data = {"process": self.process, "active": self.active, "sessions": self.sessions}
+        data = {"process": self.process, "carrier": processes.process_identity(os.getpid()), "sessions": self.sessions}
         text = json.dumps(data, sort_keys=True)
         if text != self._written:
             self.box._dir("hosts")
+            if self._written is None:
+                self._remove_dead()
             path = _file(self.box.base, self.process)
             part = path.with_suffix(".part")
             part.write_text(text, encoding="utf-8")
             durable.replace(part, path, self.box.base / "hosts" / "in-use")
             self._written = text
+
+    def _remove_dead(self) -> None:
+        """The files of windows that were killed: a process identity never comes back."""
+        for path in (self.box.base / "hosts").glob("*.json"):
+            try:
+                if not _runs(json.loads(path.read_text(encoding="utf-8"))["process"]):
+                    path.unlink()
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                continue
 
     def close(self) -> None:
         for name in list(self._held):
@@ -180,16 +195,16 @@ def carry(box, process, stdin, stdout, poll=POLL_S) -> int:
         carrier.told(row)
         return row if isinstance(row, dict) else {}
 
-    def give(session, text):
+    def give(session, mail):
         nonlocal count
         count += 1
-        stdout.write(json.dumps({"n": count, "session": session, "text": text}) + "\n")
+        stdout.write(json.dumps({"n": count, "session": session, "text": mail.shown, "rule": mail.rule}) + "\n")
         stdout.flush()
         until = time.monotonic() + ACK_S
         while time.monotonic() < until:
             row = take(until - time.monotonic())
             if row and row.get("ack") == count:
-                return row.get("ok") is True
+                return row.get("ok") if isinstance(row.get("ok"), bool) else None
         return None
     carrier = Carrier(box, process, give)
     try:

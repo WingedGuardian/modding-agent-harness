@@ -349,9 +349,12 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     Where `agentapi` fails, the command ends with the messages, which starts a turn too.
   - OpenCode: put a plugin file in `.opencode/plugins/` that exports `createMailbox()` from `agent_mailbox.mjs`, and
     register the server with `mcp_registration` (host `opencode`). The plugin names the session in each mailbox call and
-    starts one hidden `mailbox.py carry` for its window, which ends with it. A session is reached from its first turn in
-    a window on; `opencode run` is not. The message shows as typed text, and says that it is not. Measured on the V1
-    command line 1.18.34; Desktop and V2 are not covered.
+    starts one hidden `mailbox.py carry` for its window, which ends with it. Every session is reached from its first
+    turn in a window on, whether it ever used the mailbox or not; a session opened again gets the mail that waited at its
+    first turn there, because OpenCode names it only then. One that is open in two windows gets its mail in the one it was
+    used in last. `opencode run` is not reached. The user sees who wrote and what; how to treat it goes to the agent only.
+    A message counts as delivered when it shows up in the session: OpenCode answers "accepted" also for one it then
+    drops. Measured on the V1 command line 1.18.34; Desktop and V2 are not covered.
 - **The sender is told what happened:** delivered, handed over and when it starts, waiting and why, or closed with the
   unread count. A closed session is never opened: its mail waits, and is handed over when it is open again. (Codex's
   shared server goes on running a conversation for about a minute after its window closed; a message in that minute is

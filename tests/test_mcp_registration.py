@@ -182,6 +182,17 @@ class OpenCode(Base):
                 act("opencode")
         self.assertEqual((self.root / self.FILE).read_text(), text)
 
+    def test_switched_off_the_way_opencode_does_it_stays_off_and_can_be_taken_out(self):
+        self.add("opencode")
+        data = json.loads((self.root / self.FILE).read_text(encoding="utf-8"))
+        data["mcp"]["agent-mailbox"]["enabled"] = False
+        (self.root / self.FILE).write_text(json.dumps(data))
+        self.assertEqual(reg.check(self.root, "opencode", "agent-mailbox", CMD, ARGS, self.state), "ok")
+        self.assertEqual(self.add("opencode"), [])
+        self.assertIs(json.loads((self.root / self.FILE).read_text())["mcp"]["agent-mailbox"]["enabled"], False)
+        self.remove("opencode")
+        self.assertNotIn("agent-mailbox", (self.root / self.FILE).read_text() if (self.root / self.FILE).exists() else "")
+
 
 class Codex(Base):
     def config(self):

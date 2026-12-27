@@ -166,12 +166,19 @@ def _servers(mcp, rel, agent=""):
     return servers
 
 
+def _same(present, entry) -> bool:
+    """OpenCode has a switch in the entry itself: switched off by the user, it is still the entry this tool writes."""
+    if isinstance(present, dict) and present.get("enabled") is False and "enabled" in entry:
+        present = dict(present, enabled=entry["enabled"])
+    return present == entry
+
+
 def _json_plan(root: Path, state, agent, name, rel, entry):
     """-> (changes, status) for the entry in one JSON file; status is ok | missing | outdated | different."""
     raw = _read(root / rel)
     config = _load_json(raw, rel)
     present = _servers(config, rel, agent).get(name)
-    if present == entry:
+    if _same(present, entry):
         return [], "ok"
     if present is not None and not (state is not None and _receipt(state, agent, name, rel).get("entry") == present):
         return [], "different"
@@ -185,7 +192,7 @@ def _json_remove(root: Path, state: Path, agent, name, rel, entry) -> list:
     present = _servers(config, rel, agent).get(name)
     if present is None:
         return []
-    if present != entry and _receipt(state, agent, name, rel).get("entry") != present:
+    if not _same(present, entry) and _receipt(state, agent, name, rel).get("entry") != present:
         raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, rel))
     if not _restore(root, state, agent, name, rel):
         del config[_key(agent)][name]

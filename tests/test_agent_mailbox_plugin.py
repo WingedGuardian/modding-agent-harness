@@ -20,20 +20,30 @@ for line in sys.stdin:
     row = json.loads(line); print(json.dumps(row), file=log, flush=True)
     if "active" in row and n == 0:
         n = 1
-        print("no json"); print(json.dumps({"n": 1, "session": row["active"], "text": "MAILBOX. caf\\u00e9"}), flush=True)
+        print("no json"); print(json.dumps({"n": 1, "session": row["active"], "text": "MAILBOX. caf\\u00e9", "rule": "RULE"}), flush=True)
 print(json.dumps({"ended": True}), file=log, flush=True)
 '''
 
 DRIVER = '''
+import { existsSync, readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 const { createMailbox } = await import(pathToFileURL(process.argv[2]))
 const setup = JSON.parse(process.argv[3]), prompts = []
 const parents = { ses_child0001: "ses_root00001" }
 const client = { session: {
-  get: async ({ path }) => ({ data: { id: path.id, title: "Fix the build", parentID: parents[path.id] } }),
-  promptAsync: async x => { prompts.push(x); if (setup.throws) throw new Error("gone"); return setup.error ? { error: { name: "x" } } : { response: { status: 204 } } },
+  get: async ({ path }) => setup.lost === "error" ? { error: { name: "x" } } : setup.lost ? Promise.reject(new Error("x"))
+    : { data: { id: path.id, title: "Fix the build", parentID: parents[path.id] } },
+  // As measured in 1.18.34: it answers 204 whatever comes of the prompt; the message is in the session once chat.message ran.
+  promptAsync: async x => {
+    prompts.push(x)
+    if (setup.throws) throw new Error("gone")
+    if (setup.error) return { error: { name: "x" } }
+    if (setup.fails) await hooks.event({ event: { type: "session.error", properties: { sessionID: x.path.id, error: {} } } })
+    else if (!setup.silent) await hooks["chat.message"]({ sessionID: x.path.id, ...x.body }, { parts: x.body.parts })
+    return { response: { status: 204 } }
+  },
 } }
-const hooks = await createMailbox({ argv: ["opencode", ...(setup.argv ?? [])] })({ client })
+const hooks = await createMailbox({ argv: ["opencode", ...(setup.argv ?? [])], arrivesMs: 300 })({ client })
 await hooks.config({ mcp: setup.mcp })
 const model = { providerID: "p", modelID: "m" }
 await hooks["chat.message"]({ sessionID: "ses_child0001", agent: "explore", model })
@@ -44,7 +54,8 @@ for (const [tool, args] of [["agent-mailbox_send", { to: "x", _session: "forged"
   await hooks["tool.execute.before"]({ tool, sessionID: "ses_child0001", callID: "c" }, output)
   calls.push(output.args)
 }
-await new Promise(r => setTimeout(r, 1500))
+const answered = () => existsSync(setup.log) && readFileSync(setup.log, "utf8").includes('"ack"')
+for (let n = 0; n < (setup.quiet ? 5 : 100) && !answered(); n++) await new Promise(r => setTimeout(r, 100))
 await hooks.event({ event: { type: "session.status", properties: { sessionID: "ses_root00001", status: { type: "idle" } } } })
 await hooks.event({ event: { type: "session.updated", properties: { sessionID: "ses_root00001", info: { id: "ses_root00001", title: "New" } } } })
 await hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_root00001" } } } })
@@ -64,6 +75,7 @@ class ThePlugin(unittest.TestCase):
             (base / "driver.mjs").write_text(DRIVER, encoding="utf-8")
             log = base / "log"
             entry = {"type": "local", "command": [sys.executable, "-B", str(base / "carry.py"), str(log), "serve", "--label", "x"]}
+            setup.update(log=str(log))
             setup.setdefault("mcp", {"agent-mailbox": dict(entry, **setup.pop("entry", {}))})
             done = subprocess.run([NODE, str(base / "driver.mjs"), str(MODULE), json.dumps(setup)], capture_output=True,
                                   text=True, encoding="utf-8", timeout=60,
@@ -80,7 +92,8 @@ class ThePlugin(unittest.TestCase):
         prompt, = out["prompts"]
         self.assertEqual(prompt["path"], {"id": "ses_root00001"})
         self.assertEqual(prompt["body"], {"agent": "build", "model": {"providerID": "p", "modelID": "m"},
-                                          "parts": [{"type": "text", "text": "MAILBOX. caf\u00e9"}]})
+                                          "parts": [{"type": "text", "text": "MAILBOX. caf\u00e9"},
+                                                    {"type": "text", "text": "RULE", "synthetic": True}]})  # not shown
 
     def test_it_tells_what_changes_and_ends_with_the_window(self):
         _, rows = self.run_plugin()
@@ -89,9 +102,23 @@ class ThePlugin(unittest.TestCase):
                                      {"gone": "ses_root00001"}, {"ended": True}])
 
     def test_a_message_opencode_did_not_take_is_answered_with_no(self):
-        for how in ("throws", "error"):
+        for how in ("throws", "error", "fails"):
             with self.subTest(how):
                 self.assertIn({"ack": 1, "ok": False}, self.run_plugin(**{how: True})[1])
+
+    def test_accepted_but_never_seen_in_the_session_is_answered_with_not_known(self):
+        self.assertIn({"ack": 1, "ok": None}, self.run_plugin(silent=True)[1])
+
+    def test_a_session_that_cannot_be_looked_up_gets_no_mail_and_its_calls_say_so(self):
+        for how in ("error", "throws"):
+            with self.subTest(how):
+                out, rows = self.run_plugin(lost=how, quiet=True)
+                self.assertEqual((out["prompts"], rows), ([], []))
+                self.assertEqual(out["calls"][0], {"to": "x", "_session": ""})
+
+    def test_a_program_that_cannot_be_started_does_not_disturb_the_users_message(self):
+        out, rows = self.run_plugin(mcp={"agent-mailbox": {"command": [7, "serve"]}}, quiet=True)
+        self.assertEqual((out["prompts"], rows), ([], []))
 
     def test_each_mailbox_call_names_the_session_the_user_sees_and_no_other_call_does(self):
         out, _ = self.run_plugin()
@@ -101,7 +128,7 @@ class ThePlugin(unittest.TestCase):
         for setup in ({"mcp": {}}, {"entry": {"enabled": False}}, {"argv": ["run", "a task"]},
                       {"mcp": {"agent-mailbox": {"type": "remote", "url": "http://127.0.0.1"}}}):
             with self.subTest(setup):
-                out, rows = self.run_plugin(**setup)
+                out, rows = self.run_plugin(quiet=True, **setup)
                 self.assertEqual((out["prompts"], rows), ([], []))
                 self.assertEqual(out["calls"][0]["_session"], "ses_root00001")
 

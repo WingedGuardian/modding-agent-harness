@@ -439,6 +439,26 @@ class Mailbox:
         except OSError:
             pass
 
+    def bind(self, process, session_id) -> None:
+        """The OpenCode window PROCESS has a mailbox server under a name whose session is not known yet: from now on it
+        stands for SESSION_ID, the one in use there, unless that one runs under a name of its own. Bound once: a name
+        that followed whichever session was used last would give one session's mail to another."""
+        if any(live for _, live in self.conversation("opencode", session_id)):
+            return
+        for path in (self.base / "sessions").glob("*.json"):
+            rec = _read_json(path) or {}
+            if rec.get("host") == "opencode" and not rec.get("session_id") and rec.get("host_process") == process \
+                    and self.live(path.stem):
+                rec["session_id"] = session_id
+                _write_json(path, rec)
+                return
+
+    def _carried(self, rec) -> bool:
+        """An OpenCode session that is open in a window whose plugin hands its mail over. Its window's one mailbox server
+        holds only the name of the session that called last, so the lock on a name does not tell."""
+        return rec.get("host") == "opencode" and isinstance(rec.get("session_id"), str) and \
+            rec["session_id"] in opencode_sessions.open_sessions(self.base)
+
     def join(self, name, host, project, about="", host_process=None, session_id=None) -> "Session":
         check_name(name)
         self._ensure()
@@ -473,7 +493,8 @@ class Mailbox:
 
     def directory(self) -> list:
         """`sessions` with what each session is called on screen and what it is doing: `title`, `state` and `open`. An
-        open Codex conversation that never joined is listed too, with no `name` and its conversation as `thread`."""
+        open Codex or OpenCode conversation that never joined is listed too, with no `name` and its conversation as
+        `thread`."""
         rows, claude, titles = self.sessions(), claude_sessions(), codex_sessions.titles()
         opencode = opencode_sessions.open_sessions(self.base)
         by_name = {row["name"]: row for row in rows}
@@ -481,33 +502,34 @@ class Mailbox:
             rec = self.record(row["name"]) or {}
             sid = rec.get("session_id") if isinstance(rec.get("session_id"), str) else ""
             told = claude.get(sid, {}) if row["host"] == "claude" else {}
-            if row["host"] == "opencode":
-                told = opencode.get(sid) or (next((o for o in opencode.values() if o["active"] and
-                                                   o["process"] == rec.get("host_process")), {}) if not sid else {})
             row.update(open=row["live"], thread="", state=told.get("state", ""),
                        title=one_line(told.get("title") or (titles.get(sid) if row["host"] == "codex" else ""), 80))
-            if row["host"] == "codex" and sid:
+            if row["host"] == "codex" and sid or sid in opencode:
                 row["open"] = False                         # its conversation says so, not its mailbox server
+
+        def show(host, thread, names, state, title):
+            running = [name for name in names if by_name.get(name, {}).get("live")]
+            if names:
+                row = by_name[(running or names)[0]]
+            else:
+                row = {"name": "", "live": False, "host": host, "project": "", "about": "", "joined": "",
+                       "unread": 0, "renamed_to": "", "stand_in": False}
+                rows.append(row)
+            row.update(open=True, thread=thread, state=state, title=one_line(title, 80))
         for found in codex_sessions.conversations():
             names = [name for name, _ in self.conversation("codex", found.thread)]
             if not names:                                   # known by its window's process, before any mailbox call
                 names = [row["name"] for row in rows if row["live"] and row["host"] == "codex" and not found.shared
                          and not (self.record(row["name"]) or {}).get("session_id")
                          and ((self.record(row["name"]) or {}).get("host_process") or {}).get("pid") == found.pid]
-            running = [name for name in names if by_name.get(name, {}).get("live")]
-            if names:
-                row = by_name[(running or names)[0]]
-            else:
-                row = {"name": "", "live": False, "host": "codex", "project": "", "about": "", "joined": "",
-                       "unread": 0, "renamed_to": "", "stand_in": False}
-                rows.append(row)
-            row.update(open=True, thread=found.thread, state=found.state(),
-                       title=one_line(titles.get(found.thread), 80))
+            show("codex", found.thread, names, found.state(), titles.get(found.thread))
+        for sid, told in opencode.items():
+            show("opencode", sid, [name for name, _ in self.conversation("opencode", sid)], told["state"], told["title"])
         return rows
 
     def address(self, to):
         """(name, its record) of the session TO stands for: a name, or the title or conversation id of one open
-        session. The record was read before anything asked whether its session runs. An open Codex conversation without
+        session. The record was read before anything asked whether its session runs. An open conversation without
         a name gets one here, and takes it over at its first mailbox call. Raises Refused."""
         try:
             if self.record(check_name(to)) is not None:     # checked first: no file is opened for a name that is none
@@ -547,7 +569,7 @@ class Mailbox:
         return name, rec
 
     def _name_conversation(self, row) -> str:
-        base = "codex-" + (slug(row["title"])[:30].strip("-") if re.search("[a-z0-9]", row["title"], re.I) else
+        base = row["host"] + "-" + (slug(row["title"])[:30].strip("-") if re.search("[a-z0-9]", row["title"], re.I) else
                            row["thread"][-8:])
         for number in range(1, 100):
             name = base if number == 1 else "{}-{}".format(base, number)
@@ -555,7 +577,7 @@ class Mailbox:
                 with locking.exclusive(self._lock_path(name), wait=0.2):
                     if self.record(name) is None:
                         _write_json(self._dir("sessions") / (name + ".json"), {
-                            "host": "codex", "project": "", "about": "", "joined": _now(), "pid": None,
+                            "host": row["host"], "project": "", "about": "", "joined": _now(), "pid": None,
                             "host_process": None, "session_id": row["thread"], "token": uuid.uuid4().hex,
                             "since_ns": time.time_ns(), "used": True})
                         return name
@@ -587,7 +609,7 @@ class Mailbox:
             if not self.waiting(name):
                 return "its agent has not started the command that waits for its mail"
         elif host == "opencode":
-            if not self.waiting(name):
+            if not self._carried(rec):
                 return "the mailbox plugin does not run in its window, or it had no turn there yet"
         else:
             return "the mailbox has no way to start a session of host {}".format(json.dumps(host, ensure_ascii=False))
@@ -673,7 +695,7 @@ class Mailbox:
         sender_rec = self.record(sender) or {}
         token = to_rec.get("token")
         codex = to_rec.get("host") == "codex"
-        live = self.live(to)
+        live = self.live(to) or self._carried(to_rec)
         # Not running: still the membership the name last had. The same conversation coming back takes that token
         # again and reads the mail as its own; anyone else under the name reads it as an earlier session's.
         _write_json(inbox / (stamp + ".json"), {"from": sender, "to": to, "sent": _now(), "text": body,
@@ -1666,10 +1688,11 @@ class Server:
         `_note_conversation`."""
         thread = next((meta[key] for key in ANTIGRAVITY_IDS + (OPENCODE_ID,)
                        if isinstance(meta.get(key), str) and _THREAD_RE.match(meta[key])), None)
-        known = self.session._meta.get("session_id")
+        learned = self.session._meta.get("session_id")
+        known = (self.box.record(self.session.name) or {}).get("session_id") or learned     # see `Mailbox.bind`
         if thread and known and thread != known:
             self._serve_another_conversation(thread)
-        elif thread and not known:
+        elif thread and thread != learned:
             try:
                 self.session.set_session_id(thread)
                 self._take_back, self._take_back_tries, self._gather = thread, 0, True
@@ -1803,6 +1826,9 @@ class Server:
         args = dict(args or {})
         named = args.pop(OPENCODE_ID, None)
         if self.host == "opencode":
+            if named == "":                                 # see `root` in agent_mailbox.mjs
+                raise Refused("the mailbox could not tell which conversation this call belongs to; nothing was read or "
+                              "sent. Call again.")
             meta = {OPENCODE_ID: named}
         with self._naming:
             self._note_conversation(meta)
