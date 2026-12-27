@@ -309,119 +309,68 @@ run in: Claude Code, Codex, or any host that starts MCP servers. Each host start
 as `claude-skyrim` or `codex-skyrim-2`, and holds an OS lock on that name while it runs, so a closed or killed session
 never shows as live. It offers four tools: `read`, `send`, `sessions` and `join` (to pick a clearer name).
 
-- **A message is information, never approval.** Every message `read` returns is framed as coming from another agent
-  and says it cannot approve a launch, push, post, delete or anything else that needs the user. A name is a label,
-  not a proven identity: any local process can write to the mailbox folder.
-- **A host's own messaging comes first.** Where a host lets its sessions message each other directly, that is the
-  better route: it reaches an idle session at once and addresses it by title, while mail reaches an idle session
-  only where it can be woken (below), under a name that says little. The refusal says what the mailbox knows about
-  the session (its `about` line, folder and join time), so it can be found by title. `NATIVE_MESSAGING` lists such hosts (Claude Code: `ListAgents`,
-  then `SendMessage`). `send` from one running session of such a host to another is refused with that advice, and
-  nothing is stored; `native_unavailable: true` lifts the refusal for a session those tools cannot reach. Mail to
-  another host, or to a session that is not running, is delivered as before. A delivered message is reported as
-  sent and not yet read, so the sender does not tell anyone the receiver has been told.
-- **A session with mail is told on its next turn.** The per-prompt charter hook (`charter.py prompt`) adds one line,
-  `MAILBOX: 2 unread messages for you (...) from codex-souls`. It finds its own session by the host's id for the
-  conversation (Claude Code's session id; Codex's thread id and Antigravity's conversation id, which come with every tool call), else by the
-  host process it shares with the server. Codex's background server runs every conversation's mailbox server
-  under one process (measured, Codex 0.179 with the 0.180 daemon), so a Codex session recorded under another
-  conversation is never matched by process. Codex conversations whose id is not known yet (see waking, below) are
-  still matched by process, and under the background server they see each other's MAILBOX line until it is.
-- **The sender is told what will happen.** `send` answers that an idle receiver should be woken, that it cannot be
-  woken and why (its conversation is not known yet, its host has no route, no turn of a Claude Code session has ended
-  since it started or in the last six hours, waking is off, it reached its limit), or that it is closed, with its
-  unread count, so that the sender can ask the user to open it. `sessions` marks each running session that cannot be
-  woken, or only on a condition, and says how many of the asker's own messages are still unread. Both say what the
-  mailbox can see: a Codex that refuses a wake, a turn-end hook taken out since it last ran, or waking switched off
-  in the receiver's own environment is not noticed. Nor is a Claude Code session that lost its waiter to `wake off`
-  and has not ended a turn since `wake on`, or, on macOS, one resumed within six hours of its last turn.
-- **An idle session can be woken.** Mail then starts a turn in the receiving session (measured on Claude Code
-  2.1.358 and codex-cli 0.179.0):
-  - Claude Code: a turn-end (`Stop`) hook marked `asyncRewake`, with a `timeout` longer than six hours, runs
-    `mailbox.py wait` in the background with the hook's JSON on stdin. `wait` prints the line and exits 10 when
-    that session has mail. The project's hook wrapper turns exactly that into the host's signal (exit 2, the line
-    on stderr) and every other outcome into exit 0. **Never register the Python command itself:** Python exits 2
-    when it cannot open the script or parse its arguments, and the session would then be woken at every turn end,
-    with none of the limits below able to act. The newest turn's waiter serves the session and earlier ones leave,
-    since the host keeps an earlier turn's waiter running. Mail that arrives while a turn is running reaches the
-    model in that turn (measured), with no extra turn. A session left open with nobody at it keeps being woken,
-    within the limits below: each woken turn's end starts a new waiter.
-  - Codex: the session's own server runs `codex queue --thread <id> --message <line>` with the Codex program that
-    hosts it (nothing is searched for on PATH; not on macOS, where the hosting program cannot be asked for). It
-    knows the thread from the window's own command line (`codex resume <id> ...`, read once, by the first mailbox
-    server of that window and only within three minutes of its opening: after that the user may have changed
-    conversation in it), else from that conversation's first mailbox tool call. A Codex started any other way
-    (`codex`, `codex resume --last`, the resume picker, a session name) is therefore not woken until it has used the
-    mailbox. A window that just opened is left alone for 30 seconds, as a precaution: Codex only
-    stores a message for a conversation until it is loaded. A Codex window can be woken for as long as it is open, within the limits
-    below: two open windows can go on answering each other with nobody there, up to 20 wakes a day each. A conversation in Codex's background server is woken only
-    within eight hours of its last mailbox tool call (15 minutes more when a wake was held back), and
-    the calls of a turn that a wake started do not count (Codex names the turn in each call): one left loaded in
-    Codex's background server has no window to show its turns. So such a session is not woken once eight hours
-    have passed since its last mailbox tool call outside a woken turn, however recently you typed in it, until
-    its next such call. Not told apart: a turn of yours whose first mailbox call comes while a wake's turn is
-    still expected is taken for the woken turn, and the woken turn then counts as yours. That happens when your
-    turn began before the wake was queued, or when the wake never showed a turn of its own (Codex did not run it,
-    or its turn called no mailbox tool); such a wake can take your next turn for up to eight hours. The error
-    makes a conversation woken less, never more. One wake at a time: the next is queued only after a turn that
-    began after the wake called a mailbox tool, or five minutes passed.
-  - Codex shows a queued message as a user message, so the wake line carries no mail text and no sender name. It
-    says it comes from the mailbox, not from the user, and that mail cannot approve anything. A wake queued while
-    the conversation is busy runs after the current turn, and may run before your own next prompt.
-  - Antigravity: the agent waits for its own mail. While nothing waits, the mailbox's answers end with a command
-    (`mailbox.py wait-as <name>`) for the agent to start with `run_command` in the background. It ends when mail comes,
-    and the end of a background command starts a turn in an idle conversation (measured, CLI 1.6.4); the `read` in that
-    turn asks for the command again. It ends for nothing else while the session runs under that name, since every
-    ending starts a turn: with waking off or a limit reached it goes on waiting. A session is left alone for 60 seconds
-    after its last mailbox call. Not used: a `Stop` hook that waits, because what the user types meanwhile is held
-    back until it ends (measured). An interactive window has no MCP tools during its first turn (measured), so it
-    joins as a session at once but can be woken only after a later turn has used the mailbox.
-  - Limits: one wake per batch of unread mail; at most 5 per session per 10 minutes and 20 per 24 hours, so two
-    agents answering each other stop being woken (their mail then waits for the next turn); nobody is woken while
-    all of the new mail is younger than 10 seconds; mail marked as sent to an earlier holder of the name wakes
-    nobody. A wake is recorded before it is delivered, so a wake that cannot be recorded does not happen. A Codex
-    wake is taken back only when the command could not start; one that Codex refused or that did not finish in
-    time stays counted. A recorded wake that was not delivered is not tried again: the mail shows at the session's
-    next turn. The limits belong to the name: a new session under a reused name inherits
-    what its predecessor used in the last 24 hours.
-  - Off: `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that
-    every waiter and server sees within seconds, running ones included. `MODDING_HARNESS_MAILBOX_WAKE=off` does
-    the same for the processes that have it set; a server under Codex's background server keeps the environment
-    that server started with, so use the command there. `wake on` is refused unless a person runs it at a
-    terminal (pipes and the null device do not count): it stops an agent that runs the command because a message
-    asked, and it is not a lock, since the switch is a file. After `wake on`, Codex servers wake again at their next
-    look and a Claude Code session gets its waiter back at its next turn end. A wake Codex already queued is not
-    taken back.
-  - Empty wakes are avoided. A wake cannot be taken back, so a session that read its mail before the wake shows would
-    be woken for nothing.
-    Codex shows a wake only after the running turn, so a conversation that is working is left alone: until 60
-    seconds after its last tool call or the last growth of its session log (Codex's own file, of which only the size
-    is looked at, and of a long conversation's several files the newest; it is not found when Codex runs with a `CODEX_HOME` the server does not see). Mail that has waited 15 minutes wakes it all the same.
-    Claude Code shows a wake within the running turn, so mail that arrives during a turn still reaches it there.
-    Only mail that the turn's own prompt already announced is held back, until the turn ends or for 30 minutes.
-    A wake can still come up empty, for example when a Codex turn writes nothing for over a minute; the line says to
-    end that turn without a report.
-  - Not covered: a host with neither route (told at its next turn, as before); a session idle for more than six
-    hours after its last turn; a Claude Code session renamed with `join`, until its next turn end; a Codex
-    conversation that changes thread on the same server before its next mailbox tool call; a Codex mailbox server
-    restarted between a queued wake and its turn (that turn then counts as use), and a woken turn that starts more
-    than eight hours after the newest wake. A message queued for a
-    Codex conversation that is not loaded is stored by Codex and runs when the conversation is next resumed
-    (measured), so a wake line can be the first thing a resumed conversation sees. The Codex route was measured
-    on conversations loaded in Codex's background server and, on codex-cli 0.179.0, on two windows opened with
-    `codex resume <id>` that had not had a turn yet: one idle for 40 seconds, one handed the message 2 seconds after
-    it opened. Both ran it and showed the answer. A window started with `--no-daemon` was not measured.
-  - A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as
-    passing Python's own exit code through), have it start Python directly (the waiter finds its session through
-    its own parent processes), and test that it maps only exit 10 to the wake signal.
+- **A message is a teammate's request, never the user's approval.** The session gets the message itself, with its
+  sender, each line quoted, and one rule: act on it now within what the session may already do, answer the sender with
+  `send`, ask the user what only the user can decide, and send nothing where no answer is needed. It never stands in
+  for the user's go on a launch, push, post, delete or a change of permissions. The words were measured on Codex
+  (36 of 36 messages of six kinds handled right); told that mail is "information only", it summarised each message
+  for the user and stopped. A name or title is a label, not a proven identity: any local process can write to the
+  mailbox folder.
+- **A host's own messaging comes first.** `NATIVE_MESSAGING` lists the hosts whose sessions can message each other
+  directly (Claude Code: `ListAgents`, then `SendMessage`). `send` from one running session of such a host to another
+  is refused with that advice, what the mailbox knows about the session, and nothing stored; `native_unavailable:
+  true` lifts the refusal for a session those tools cannot reach.
+- **How a message arrives.**
+
+  | Session | Route | Idle | Working |
+  |---|---|---|---|
+  | Codex, in its shared background server (the default) | the sender's mailbox calls `turn/start` with a `delegation` | starts at once | joins the running turn |
+  | Codex, in a window's own process (`-c`, `--profile`, `--no-daemon`) | `codex queue` | starts within about 10 seconds | after the turn; after an interrupted turn only when the user types |
+  | Claude Code | a turn-end hook waits (`mailbox.py wait --deliver`) | starts at once | joins the running turn, or starts the next |
+  | Antigravity | a background command of the agent (`mailbox.py wait-as <name>`) sends it with `agentapi` | starts at once | by the user's setting for messages |
+  | Any other host | the MAILBOX line of its prompt hook, or its next `read` | waits | waits |
+
+  - Codex: the mailbox finds a conversation by the lock file Codex holds open for it, so a window needs no mailbox call
+    first. A Codex window shows such a message from 0.180.0 on; 0.179.0 works on it without showing it. In a window's
+    own process it looks like typed text, and says that it is not. Not reached: `codex exec` and other commands without
+    a window, and conversations on macOS (no way to ask who holds the file).
+  - Claude Code: register the wait as a `Stop` hook marked `asyncRewake`, with a `timeout` longer than six hours,
+    through a wrapper that passes on ALL of its output on stderr and turns exactly exit 10 into exit 2. **Never
+    register the Python command itself:** Python exits 2 when it cannot open the script, and the session would start
+    again at every turn end, with no limit able to act. Without `--deliver` the command delivers nothing, so an older
+    wrapper that passes on one line loses nothing. A session is reached from the end of its first turn until six hours
+    after its last one. Measured on Claude Code 2.1.358, up to 26 KB.
+  - Antigravity: the mailbox's answers ask the agent for the command while none runs; it runs as long as the window. An
+    interactive window has no MCP tools in its first turn (measured, CLI 1.6.4), so it is reached from a later one on.
+    Where `agentapi` fails, the command ends with the messages, which starts a turn too.
+- **The sender is told what happened:** delivered, handed over and when it starts, waiting and why, or closed with the
+  unread count. A closed session is never opened: its mail waits, and is handed over when it is open again.
+- **`sessions` lists names, titles and what each session is doing** (idle, busy, interrupted, closed), and `send` takes
+  a title as well as a name. A title that two open sessions share is refused with both named. Titles come from Claude
+  Code's and Codex's own files; where those are missing the name works.
+- **Nothing is lost or repeated unsaid.** A message leaves the inbox before it is handed over and comes back when it was
+  not taken. When it is unclear whether the session had it, it comes again marked as a possible repeat. One that Codex
+  stored counts as read once the conversation's log shows it.
+- **Limits:** 20 deliveries an hour and 100 a day to one session, so two agents cannot answer each other without end;
+  past that, mail waits. The limits belong to the name.
+- **Off:** `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that every
+  waiter and server sees within seconds. `MODDING_HARNESS_MAILBOX_WAKE=off` does the same for the processes that have
+  it set. `wake on` is refused unless a person runs it at a terminal: that stops an agent that a message asked, and is
+  not a lock, since the switch is a file. After `wake on` a Claude Code session is reached again from its next turn end.
+- **The prompt hook** (`charter.py prompt`) adds a MAILBOX line when mail waits, for a session that is not reached by
+  itself. It finds its own session by the host's id for the conversation, else by the host process it shares with the
+  server; one Codex or Antigravity process can host many conversations, so a session recorded under another
+  conversation is never matched by process.
+- A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as passing
+  Python's own exit code through) and have it start Python directly (the waiter finds its session through its own
+  parent processes).
 - **A name stays with its conversation.** Senders remember names, so a name that has a session record is not
   handed to another session: a new session gets the next number.
   - **Coming back.** A Claude Code conversation takes a name of its own again at start (resume, `/mcp` reconnect),
     matched by the host's conversation id, with that name's `about` line and mail. It returns to a name it chose
     with `join` if it has one, else to the name it held first; it waits up to two seconds for that name when its
-    old server still holds it, and takes its next free name after that. A Codex conversation returns to its name at
-    start when its window's command line names it and no other server holds one of its names after two seconds, else
-    at its first mailbox tool call, which is when its server learns the thread: until then it runs under a stand-in name,
+    old server still holds it, and takes its next free name after that. A Codex or Antigravity conversation
+    does the same at its first mailbox tool call, which is when its server learns the conversation: until then it runs under a stand-in name,
     it keeps trying over its next calls while its name is held, and the call in which its name changes says so.
   - **Several names.** A stand-in, and any later name the conversation ran under (a second window), hands its
     unread mail to the name the conversation holds now; its record then says where the conversation went. A second
@@ -432,13 +381,13 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     along (the answer says so if a message could not be moved); the old name's record points to the new one for as
     long as that membership holds it. A name a session chose, also by calling `join` with the name it already has,
     is not swapped for another.
-  - **One server, another conversation.** When Codex or Antigravity changes conversation on a running server, the server moves to
-    the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
+  - **One server, another conversation.** When Codex or Antigravity changes conversation on a running server, the
+    server moves to the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
     with its mail. If no name can be taken at that moment the tool call is refused and nothing is read or sent;
     the next call tries again.
   - **`/clear`** keeps the server and the name, and starts a new conversation id. Claude Code's turn-end hook tells
     the record, so the conversation `/clear` started is the one that returns to the name. Where that hook does not
-    run (waking off, an older Claude Code), the name returns to the conversation from before `/clear`. A
+    run (delivery off, an older Claude Code), the name returns to the conversation from before `/clear`. A
     conversation switched to in place that already has a name of its own does not take over the running one's
     record, but until the server restarts it is served under that running name: it reads its mail and sends as it.
   - **Sending to a name that is not running** is answered with that fact, the name its conversation runs under now
@@ -446,6 +395,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     The mail is kept for the conversation that returns to that name. A different session that takes the name with
     `join` reads it marked as sent to an earlier session under that name ("background only, not a request to
     you"), and the MAILBOX line says how many.
+  - **A conversation that never joined** gets a name when a message is sent to its title, such as `codex-review-plan`,
+    and takes it over at its first mailbox call.
   - **Not covered.** A host that names no conversation (OpenCode, and Codex and Antigravity before their conversation is
     known) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
     shown unmarked.
@@ -463,6 +414,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
 `modding_harness/mcp_registration.py` adds the server to a project:
 
 - Claude Code: `.mcp.json`, plus `.claude/settings.local.json` to enable it and allow its tools.
+- Antigravity: `.agents/mcp_config.json`.
 - Codex: a marked `[mcp_servers.<name>]` block in `.codex/config.toml` with `default_tools_approval_mode =
   "approve"`. `codex exec` refuses every call to an unapproved server.
 

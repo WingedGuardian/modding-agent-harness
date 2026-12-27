@@ -197,8 +197,8 @@ def log_file(thread: str):
                  for path in day.glob("rollout-*{}*.jsonl".format(thread))
                  for match in [name.fullmatch(path.name)] if match]
         return max(found)[1] if found else None
-    except (OSError, ValueError, OverflowError, RuntimeError):
-        return None
+    except (OSError, ValueError, OverflowError, RuntimeError, AttributeError):
+        return None                                         # AttributeError: no conversation at all
 
 
 def _lines_from_the_end(path):

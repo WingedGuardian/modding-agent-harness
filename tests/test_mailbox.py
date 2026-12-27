@@ -1534,12 +1534,12 @@ class NamesAreIdentities(StoreCase):
         self.assertEqual(self.box.unread("codex-skyrim"), 1)                        # kept for when it comes back
         self.assertNotIn("is not running now", sender.call("send", {"to": "codex-skyrim-2", "text": "hello"}))
 
-    def test_sending_to_a_name_its_session_left_says_where_that_session_went(self):
+    def test_a_message_to_a_name_its_session_left_goes_where_that_session_went(self):
         renamed = self.server(sid="conversation-a")
         renamed.call("join", {"name": "claude-toolkit"})
         sender = self.join("codex-x", host="codex")
         answer = sender.send("claude-skyrim", "build done")
-        self.assertIn("Its conversation now runs as claude-toolkit.", answer)
+        self.assertIn("Sent to claude-toolkit:", answer)
         self.assertEqual(self.box.record("claude-skyrim")["renamed_to"], "claude-toolkit")
 
     def test_renaming_with_join_brings_the_unread_mail_along(self):
@@ -1579,16 +1579,17 @@ class NamesAreIdentities(StoreCase):
         session.close()
         self.assertEqual(self.box.name_of("claude", "conversation-a"), "claude-other")
 
-    def test_the_forwarding_line_follows_later_renames_and_never_points_at_a_stranger(self):
+    def test_forwarding_follows_later_renames_and_never_reaches_a_stranger(self):
         renamed = self.server(sid="conversation-a")
         renamed.call("join", {"name": "claude-toolkit"})
         sender = self.join("codex-x", host="codex")
         renamed.call("join", {"name": "claude-toolkit-2"})                          # a second rename is followed
-        self.assertIn("now runs as claude-toolkit-2.", sender.send("claude-skyrim", "again"))
-        renamed.close()                                                             # nowhere to send a sender to
-        self.assertNotIn("now runs as", sender.send("claude-skyrim", "once more"))
-        self.join("claude-toolkit-2")                                               # a DIFFERENT session takes the name
-        self.assertNotIn("now runs as", sender.send("claude-skyrim", "and again"))  # not where the conversation went
+        self.assertIn("Sent to claude-toolkit-2:", sender.send("claude-skyrim", "again"))
+        renamed.close()
+        self.assertIn("claude-toolkit-2 is not running now", sender.send("claude-skyrim", "once more"))
+        stranger = self.join("claude-toolkit-2")                                    # a DIFFERENT session takes the name
+        self.assertIn("is not running now", sender.send("claude-skyrim", "and again"))
+        self.assertNotIn("and again", stranger.read())
 
     def test_an_about_line_cannot_pass_as_the_answers_own_words(self):
         gone = self.join("codex-skyrim", host="codex")
@@ -2613,6 +2614,30 @@ class AddressingByTitle(StoreCase):
         self.assertEqual(server.session.name, "codex-fresh-window")
         self.assertEqual(sum("Fresh window!" in line for line in self.listed()), 1)
 
+    def test_a_message_to_a_name_the_session_has_left_follows_it(self):
+        """A window that started its mailbox server before it was written to keeps the name it started with."""
+        self.codex.open[T1] = (True, "idle", "Fresh window")
+        server = mailbox.Server(self.box, "skyrim", "C:/game")
+        with mock.patch.object(mailbox._Waker, "start"):
+            server.on_initialize({"clientInfo": {"name": "codex-mcp-client"}})
+            self.addCleanup(server.close)
+            self.alice.send("Fresh window", "first")
+            server.call("sessions", {}, {"threadId": T1})
+        self.assertEqual(server.session.name, "codex-skyrim")
+        self.assertIn("Delivered to codex-skyrim", self.alice.send("codex-fresh-window", "second"))
+        self.assertIn("> second", self.codex.given[1][1])
+
+    def test_a_forwarding_name_someone_else_holds_by_now_is_not_followed(self):
+        self.codex.open[T1] = (True, "idle", "")
+        session = self.join("codex-skyrim", host="codex", session_id=T1)
+        session.rename("codex-reviewer")
+        session.close()
+        (self.base / "sessions" / "codex-reviewer.json").unlink()
+        self.join("codex-reviewer", host="codex", session_id=T2)
+        self.codex.open[T2] = (True, "idle", "")
+        self.alice.send("codex-skyrim", "not for the newcomer")
+        self.assertEqual([thread for thread, _ in self.codex.given if thread == T2], [])
+
     def test_two_sessions_of_one_title_are_refused_with_both_named(self):
         self.codex.open.update({T1: (True, "idle", "Review plan"), T2: (True, "idle", "Review plan")})
         self.join("codex-skyrim", host="codex", session_id=T1)
@@ -2719,12 +2744,11 @@ class WhatASenderIsTold(StoreCase):
         self.join("opencode-x4", host="opencode").close()                            # it would get another name
         self.assertNotIn("open it", self.told("opencode-x4")[0])
 
-    def test_a_conversation_that_runs_under_another_name_is_to_be_written_to_there(self):
-        session = self.join("codex-skyrim", host="codex", session_id=T1)
-        session.rename("codex-reviewer")
-        answer = self.alice.send("codex-skyrim", "hello")
-        self.assertIn("Send to codex-reviewer", answer)
-        self.assertNotIn("open it", answer)
+    def test_a_message_reaches_a_session_that_was_renamed(self):
+        session = self.join("claude-x4", session_id="sid-bob")
+        session.rename("claude-reviewer")
+        self.assertIn("Sent to claude-reviewer", self.alice.send("claude-x4", "hello"))
+        self.assertIn("> hello", session.read())
 
     def test_the_sender_sees_how_much_of_its_own_mail_is_still_unread(self):
         receiver = self.join("claude-x4")

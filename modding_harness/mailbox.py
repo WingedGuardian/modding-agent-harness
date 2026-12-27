@@ -456,12 +456,13 @@ class Mailbox:
                        title=one_line(titles.get(found.thread), 80))
         return rows
 
-    def address(self, to) -> str:
-        """The mailbox name TO stands for: a name, or the title of one open session. An open Codex conversation that
-        has none gets one here, and takes it over at its first mailbox call. Raises Refused."""
+    def address(self, to):
+        """(name, its record) of the session TO stands for: a name, or the title of one open session. The record was read
+        before anything asked whether its session runs. An open Codex conversation without a name gets one here, and
+        takes it over at its first mailbox call. Raises Refused."""
         try:
             if self.record(check_name(to)) is not None:     # checked first: no file is opened for a name that is none
-                return to
+                return self._where_it_went(to)
         except Refused:
             pass
         wanted = one_line(to, 200).casefold() if isinstance(to, str) else ""
@@ -473,10 +474,31 @@ class Mailbox:
         if not found:
             check_name(to)                                  # says what a name looks like when this is not one
             raise Refused("no session named {}; `sessions` lists the names and titles".format(to))
-        return found[0]["name"] or self._name_conversation(found[0])
+        name = found[0]["name"] or self._name_conversation(found[0])
+        return name, self.record(name) or {}
+
+    def _where_it_went(self, name):
+        """(name, record) the session NAME stood for runs under now, else NAME's own. Only while the same membership
+        holds that name: a different session that took it since is not where this one went."""
+        seen, rec = {name}, self.record(name) or {}
+        while not self.live(name):
+            other = rec.get("renamed_to")
+            if not (isinstance(other, str) and NAME_RE.match(other)) or other in seen or not rec.get("renamed_token"):
+                break
+            next_rec = self.record(other) or {}
+            if next_rec.get("token") != rec["renamed_token"]:
+                break
+            seen.add(other)
+            name, rec = other, next_rec
+        if rec.get("host") != "codex" and not self.live(name):      # it may be open in a second window
+            for other, live, other_rec in self._conversation(str(rec.get("host")), rec.get("session_id")):
+                if live and other_rec.get("left") is not True:
+                    return other, other_rec
+        return name, rec
 
     def _name_conversation(self, row) -> str:
-        base = "codex-" + (slug(row["title"])[:30].strip("-") or row["thread"][-8:])
+        base = "codex-" + (slug(row["title"])[:30].strip("-") if re.search("[a-z0-9]", row["title"], re.I) else
+                           row["thread"][-8:])
         for number in range(1, 100):
             name = base if number == 1 else "{}-{}".format(base, number)
             try:
@@ -583,16 +605,15 @@ class Mailbox:
             raise Refused("the message is empty")
         if len(body.encode("utf-8")) > MAX_TEXT:
             raise Refused("the message is over {} bytes; send a shorter one or point to a file".format(MAX_TEXT))
-        to = self.address(to)
+        # The membership it is sent to: a different session that later holds the name reads it as mail for an EARLIER
+        # session, never as its own task (user decision 2026-12-24). Its record was read before the liveness probes, so
+        # a holder that changes in between can only make mail read as earlier, never as the newcomer's own.
+        to, to_rec = self.address(to)
         if self.unread(to) >= MAX_UNREAD:
             raise Refused("{} already has {} unread messages; wait until it reads them".format(to, MAX_UNREAD))
         inbox = self._dir("inbox", to)
         stamp = "{:020d}-{}".format(time.time_ns(), uuid.uuid4().hex[:12])
         sender_rec = self.record(sender) or {}
-        # The membership it was sent to: a different session that later holds the name reads it as mail for an
-        # EARLIER session, never as its own task (user decision 2026-12-24). The record is read BEFORE the liveness
-        # probe, so a holder that changes in between can only make mail read as earlier, never as the newcomer's own.
-        to_rec = self.record(to) or {}
         token = to_rec.get("token")
         codex = to_rec.get("host") == "codex"
         live = self.live(to)
@@ -627,22 +648,14 @@ class Mailbox:
                    for row in rows
                    if row["live"] and row["name"] != sender and row["host"] == one_line(to_rec.get("host"), 32)
                    and row["project"] == one_line(to_rec.get("project"))]
-        by_name, now_as, seen = {row["name"]: row for row in rows}, to, set()
-        while by_name.get(now_as, {}).get("renamed_to") and now_as not in seen:     # where its conversation went
-            seen.add(now_as)
-            now_as = by_name[now_as]["renamed_to"]
-        if now_as == to:                                    # not renamed, but it may be open in a second window
-            names = self.conversation(str(to_rec.get("host")), to_rec.get("session_id"))
-            now_as = next((name for name, open_now in names if open_now), to)
-        moved = ("Its conversation now runs as {0}. Send to {0}. ".format(now_as)
-                 if now_as != to and by_name.get(now_as, {}).get("live") else "")
         # A session its host gives no conversation id comes back under another name: opening it would not help.
-        opened = ": ask the user to open it" if to_rec.get("session_id") and not moved else ""
-        return ("Sent to {0}, but {0} is not running now (closed, {3} unread): nobody reads it until that conversation "
-                "comes back under this name, which may never happen{4}. {1}{2}To reach a "
-                "particular task, check `sessions` and send to the session that is running.".format(
-                    to, moved, "Running in the same folder on that host: {}. ".format(", ".join(running)) if running
-                    else "No other session of that host is running in that folder. ", self.unread(to), opened))
+        opened = ": ask the user to open it" if to_rec.get("session_id") else ""
+        return ("Sent to {0}, but {0} is not running now (closed, {1} unread): nobody reads it until that conversation "
+                "comes back under this name, which may never happen{2}. {3}To reach a particular task, check `sessions` "
+                "and send to the session that is running.".format(
+                    to, self.unread(to), opened, "Running in the same folder on that host: {}. ".format(
+                        ", ".join(running)) if running else
+                    "No other session of that host is running in that folder. "))
 
     @staticmethod
     def _handed_answer(to, outcome, why) -> str:
@@ -1641,7 +1654,7 @@ class Server:
         if native is None or to == self.session.name:
             return
         try:
-            to = self.box.address(to)
+            to, _ = self.box.address(to)
         except Refused:
             return
         rec = self.box.record(to)
