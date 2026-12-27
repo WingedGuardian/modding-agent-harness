@@ -504,7 +504,7 @@ class Mailbox:
             told = claude.get(sid, {}) if row["host"] == "claude" else {}
             row.update(open=row["live"], thread="", state=told.get("state", ""),
                        title=one_line(told.get("title") or (titles.get(sid) if row["host"] == "codex" else ""), 80))
-            if row["host"] == "codex" and sid or sid in opencode:
+            if row["host"] == "codex" and sid:
                 row["open"] = False                         # its conversation says so, not its mailbox server
 
         def show(host, thread, names, state, title):

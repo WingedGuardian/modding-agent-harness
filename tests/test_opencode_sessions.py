@@ -146,6 +146,10 @@ class CarryingMail(OpenCodeCase):
         for carrier in (first, second):
             carrier.look()
         self.assertEqual(len(self.given), 1)
+        first.give = lambda sid, mail: second.look() or True                    # while the first one is giving it
+        self.alice.send("opencode-skyrim", "still once")
+        first.look()
+        self.assertEqual(len(self.given), 1)
         first.close()
         self.alice.send("opencode-skyrim", "twice")
         second.look()
@@ -172,8 +176,37 @@ class CarryingMail(OpenCodeCase):
         server.call("sessions", {"_session": ONE})
         self.assertEqual((server.session.name, self.box.record("opencode-skyrim")["session_id"]), ("opencode-skyrim", ONE))
 
-    def test_a_session_continued_in_another_window_gets_its_mail_there(self):
+    def test_only_the_server_of_the_own_window_is_bound(self):
         other = {"pid": 4243, "start": "ft:2"}
+        self.running.append(other)
+        self.server()
+        self.server(other)
+        carrier = self.carrier()
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        self.assertEqual([self.box.record(name)["session_id"] for name in ("opencode-skyrim", "opencode-skyrim-2")], [ONE, None])
+
+    def test_a_session_with_a_running_name_is_not_given_the_name_of_a_second_server(self):
+        self.server().call("sessions", {"_session": ONE})
+        self.server()
+        carrier = self.carrier()
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        self.assertIsNone(self.box.record("opencode-skyrim-2")["session_id"])
+
+    def test_a_session_opened_again_takes_its_first_name_back(self):
+        first = self.server()
+        first.call("sessions", {"_session": ONE})
+        first.close()
+        server = self.server()
+        carrier = self.carrier()
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        server.call("sessions", {"_session": ONE})
+        self.assertEqual(server.session.name, "opencode-skyrim")
+
+    def test_a_session_continued_in_another_window_gets_its_mail_there(self):
+        other = {"pid": 4241, "start": "ft:2"}
         self.running.append(other)
         self.server().call("sessions", {"_session": ONE})
         first, second, went = self.carrier(), self.carrier(other), []
@@ -267,8 +300,9 @@ class ListedAndReached(OpenCodeCase):
         folder = self.base / "hosts"
         folder.mkdir(parents=True)
         (folder / "77.json").write_text(json.dumps({"process": {"pid": 77, "start": "ft:9"}, "sessions": {}}), encoding="utf-8")
+        (folder / "78.json").write_text(json.dumps({"process": self.running[1], "sessions": {}}), encoding="utf-8")
         self.carrier().look()
-        self.assertEqual([path.name for path in folder.glob("*.json")], ["4242.json"])
+        self.assertEqual(sorted(path.name for path in folder.glob("*.json")), ["4242.json", "78.json"])
 
     def test_without_the_plugin_the_sender_is_told(self):
         self.server()
@@ -279,7 +313,7 @@ class ListedAndReached(OpenCodeCase):
         carrier = self.carrier()
         carrier.told({"active": ONE, "title": "Old", "state": "busy"})
         carrier.look()
-        self.running.clear()
+        self.running.remove(WINDOW)
         self.assertEqual(opencode_sessions.open_sessions(self.box.base), {})
         self.assertNotIn("Old", self.listed())
 
