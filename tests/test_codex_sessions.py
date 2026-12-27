@@ -88,7 +88,10 @@ class WhichConversationsAreOpen(CodexHome):
         self.assertIsNone(codex.of_process(None))
 
     def test_no_path_can_be_smuggled_in_as_a_conversation(self):
-        self.held_by({})
+        self.held_by({"x": [20]})
+        (self.home / "sessions").mkdir()
+        (self.home / "sessions" / "x.lock").write_bytes(b"")
+        self.lock(ONE)
         for thread in ("../sessions/x", "", None, 7, ONE + "/..", ONE + "\n"):
             self.assertIsNone(codex.find(thread))
 

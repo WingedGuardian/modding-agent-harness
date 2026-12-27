@@ -877,6 +877,7 @@ class WaitingForMail(StoreCase):
         self.assertTrue(text.startswith("MAILBOX. "), text[:40])                     # the wrapper checks for it
         self.assertIn("> ready\n> for you", text)
         self.assertEqual(self.me.read(), mailbox.NO_MAIL)
+        self.assertEqual(len(list((self.base / "read" / "claude-skyrim").glob("*.json"))), 1)
 
     def test_the_wake_code_is_not_one_python_itself_exits_with(self):
         """2 is what Python returns when it cannot open the script or parse its arguments; a hook passing that
@@ -2488,6 +2489,13 @@ class SendingToCodex(StoreCase):
         self.assertIn("it may be a repeat", self.codex.given[1][1])
         self.assertEqual(self.files("inbox"), [])
 
+    def test_an_unsure_delivery_the_log_shows_is_delivered(self):
+        self.receiver()
+        self.codex.answer = (codex_sessions.UNSURE, "no answer")
+        with mock.patch.object(codex_sessions, "log_has", return_value=True):
+            self.assertIn("Delivered to codex-skyrim", self.alice.send("codex-skyrim", "hello"))
+        self.assertEqual((self.files("inbox"), len(self.files("read"))), ([], 1))
+
     def test_what_a_window_of_its_own_does_with_it_depends_on_what_it_is_doing(self):
         self.codex.answer = (codex_sessions.QUEUED, "")
         self.receiver(shared=False)
@@ -2507,6 +2515,14 @@ class SendingToCodex(StoreCase):
         self.box.sweep()
         self.assertEqual((self.files("handed"), len(self.files("read"))), ([], 1))
 
+    def test_a_message_just_queued_is_not_taken_back(self):
+        self.codex.answer = (codex_sessions.QUEUED, "")
+        self.receiver(shared=False)
+        self.alice.send("codex-skyrim", "hello")
+        self.codex.since = time.time() + 30
+        self.box.sweep()
+        self.assertEqual((len(self.files("handed")), self.files("inbox")), (1, []))
+
     def test_a_queued_message_codex_lost_comes_again(self):
         self.codex.answer = (codex_sessions.QUEUED, "")
         self.receiver(shared=False)
@@ -2515,7 +2531,7 @@ class SendingToCodex(StoreCase):
         os.utime(self.files("handed")[0], (old, old))
         self.codex.since = old - 100                                                 # no turn since: Codex holds it
         self.box.sweep()
-        self.assertEqual(len(self.codex.given), 1)
+        self.assertEqual((len(self.files("handed")), self.files("inbox")), (1, []))
         self.codex.since = old + 30                                                  # a turn ended since, without it
         self.box.sweep()
         self.box.sweep()
@@ -2649,9 +2665,10 @@ class AddressingByTitle(StoreCase):
 
     def test_the_title_of_a_closed_session_reaches_nobody(self):
         self.join("codex-skyrim", host="codex", session_id=T1).close()
-        for title in ("Review plan", "", "   ", None, 7, "no such title"):
-            with self.assertRaises(mailbox.Refused):
-                self.alice.send(title, "hello")
+        with mock.patch.object(codex_sessions, "titles", return_value={T1: "Review plan"}):
+            for title in ("Review plan", "", "   ", None, 7, "no such title"):
+                with self.assertRaises(mailbox.Refused):
+                    self.alice.send(title, "hello")
 
     def test_a_claude_code_session_is_refused_by_title_too_when_the_sender_is_one(self):
         self.claude("sid-bob", "gateway-review", "idle")

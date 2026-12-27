@@ -159,7 +159,7 @@ def conversations() -> list:
 
 def of_process(pid):
     """The one conversation a window's OWN process runs, or None. The shared server runs many: never answered there."""
-    if not pid or pid == server_pid():
+    if not pid:
         return None
     mine = [c for c in conversations() if c.pid == pid and not c.shared]
     return mine[0] if len(mine) == 1 else None
