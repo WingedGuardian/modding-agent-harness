@@ -330,6 +330,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   | Codex, in a window's own process (`-c`, `--profile`, `--no-daemon`) | `codex queue` | starts within about 10 seconds | after the turn; after an interrupted turn only when the user types |
   | Claude Code | a turn-end hook waits (`mailbox.py wait --deliver`) | starts at once | joins the running turn, or starts the next |
   | Antigravity | a background command of the agent (`mailbox.py wait-as <name>`) sends it with `agentapi` | starts at once | by the user's setting for messages |
+  | OpenCode | a plugin inside it (`agent_mailbox.mjs`) calls the session's own `promptAsync` | starts at once | at the next step of the turn |
   | Any other host | the MAILBOX line of its prompt hook, or its next `read` | waits | waits |
 
   - Codex: the mailbox finds a conversation by the lock file Codex holds open for it, so a window needs no mailbox call
@@ -346,6 +347,11 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   - Antigravity: the mailbox's answers ask the agent for the command while none runs; it runs as long as the window. An
     interactive window has no MCP tools in its first turn (measured, CLI 1.6.4), so it is reached from a later one on.
     Where `agentapi` fails, the command ends with the messages, which starts a turn too.
+  - OpenCode: put a plugin file in `.opencode/plugins/` that exports `createMailbox()` from `agent_mailbox.mjs`, and
+    register the server with `mcp_registration` (host `opencode`). The plugin names the session in each mailbox call and
+    starts one hidden `mailbox.py carry` for its window, which ends with it. A session is reached from its first turn in
+    a window on; `opencode run` is not. The message shows as typed text, and says that it is not. Measured on the V1
+    command line 1.18.34; Desktop and V2 are not covered.
 - **The sender is told what happened:** delivered, handed over and when it starts, waiting and why, or closed with the
   unread count. A closed session is never opened: its mail waits, and is handed over when it is open again. (Codex's
   shared server goes on running a conversation for about a minute after its window closed; a message in that minute is
@@ -405,8 +411,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
     you"), and the MAILBOX line says how many.
   - **A conversation that never joined** gets a name when a message is sent to its title, such as `codex-review-plan`,
     and takes it over at its first mailbox call.
-  - **Not covered.** A host that names no conversation (OpenCode, and Codex and Antigravity before their conversation is
-    known) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
+  - **Not covered.** A host that names no conversation (OpenCode without its plugin, and Codex and Antigravity before
+    their conversation is known) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
     shown unmarked.
 - **Records lapse.** A stopped session's record is deleted 30 days after it last joined or stopped (a process that
   was killed counts from its last join). That is 2 days for a session nobody can have meant: no `about` line, no
@@ -423,6 +429,7 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
 
 - Claude Code: `.mcp.json`, plus `.claude/settings.local.json` to enable it and allow its tools.
 - Antigravity: `.agents/mcp_config.json`.
+- OpenCode: `.opencode/opencode.json`, read beside the project's own `opencode.json`.
 - Codex: a marked `[mcp_servers.<name>]` block in `.codex/config.toml` with `default_tools_approval_mode =
   "approve"`. `codex exec` refuses every call to an unapproved server.
 
