@@ -2626,7 +2626,7 @@ class SendingToCodex(StoreCase):
         self.alice.send("codex-skyrim", "hello")
         self.codex.since = time.time() - 9999                                        # idle for hours before it came
         self.box.sweep()
-        self.assertEqual((len(self.files("handed")), self.files("inbox")), (1, []))
+        self.assertEqual((len(self.codex.given), len(self.files("handed"))), (1, 1))
 
     def test_a_queued_message_codex_lost_comes_again(self):
         self.codex.answer = (codex_sessions.QUEUED, "")
