@@ -314,7 +314,8 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   `send`, ask the user what only the user can decide, and send nothing where no answer is needed. It never stands in
   for the user's go on a launch, push, post, delete or a change of permissions. The words were measured on Codex
   (36 of 36 messages of six kinds handled right); told that mail is "information only", it summarised each message
-  for the user and stopped. A name or title is a label, not a proven identity: any local process can write to the
+  for the user and stopped. The rule is for the agent, so the user does not see it where the host allows that: Codex
+  from 0.180.0 on, in its shared server, shows only who wrote and what. Elsewhere it takes one line below the message. A name or title is a label, not a proven identity: any local process can write to the
   mailbox folder.
 - **A host's own messaging comes first.** `NATIVE_MESSAGING` lists the hosts whose sessions can message each other
   directly (Claude Code: `ListAgents`, then `SendMessage`). `send` from one running session of such a host to another

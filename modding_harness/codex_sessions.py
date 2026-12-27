@@ -40,6 +40,7 @@ NOT_WINDOWS = {"app-server", "mcp-server", "exec-server", "exec", "e", "review",
 TAKE_A_VALUE = {"-c", "--config", "-p", "--profile", "-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval",
                 "-C", "--cd", "-i", "--image", "--add-dir", "--enable", "--disable", "--local-provider", "--remote"}
 CAN_TELL = sys.platform == "win32" or sys.platform.startswith("linux")      # who holds a file open: `holders`
+HIDES_CONTEXT = (0, 180, 0)         # `additionalContext` reaches the agent and no window shows it (measured, 0.180.0)
 SERVER_TIMEOUT_S = 15              # one conversation with the server, start to end
 QUEUE_TIMEOUT_S = 30
 LOG_TAIL = 262144                  # bytes of a log read at a time, from its end
@@ -282,22 +283,27 @@ def _seconds(stamp) -> float:
 
 # --------------------------------------------------------------------------- handing a message over
 
-def deliver(conversation: Conversation, text: str):
-    """Hand TEXT to this conversation -> (DELIVERED | QUEUED | REFUSED | UNSURE, why). Never raises."""
+def deliver(conversation: Conversation, text: str, shown="", rule=""):
+    """Hand TEXT to this conversation -> (DELIVERED | QUEUED | REFUSED | UNSURE, why). Where Codex can tell the agent
+    something without showing it, the user sees SHOWN and the agent also gets RULE. Never raises."""
     codex = program(conversation.pid)
     if codex is None:
         return REFUSED, "its Codex program could not be found"
-    return _start_turn(codex, conversation.thread, text) if conversation.shared else \
+    return _start_turn(codex, conversation.thread, text, shown, rule) if conversation.shared else \
         _queue(codex, conversation.thread, text)
 
 
-def _start_turn(codex, thread, text):
+def _start_turn(codex, thread, text, shown="", rule=""):
     sent = False
     try:
         with Server(codex) as server:
+            apart = bool(rule) and server.version >= HIDES_CONTEXT
+            params = {"threadId": thread, "input": [], "toolOutput": {
+                "name": "agent_mailbox", "output": shown if apart else text, "kind": "delegation"}}
+            if apart:
+                params["additionalContext"] = {"agent_mailbox": {"value": rule, "kind": "application"}}
             sent = True
-            server.call("turn/start", {"threadId": thread, "input": [], "toolOutput": {
-                "name": "agent_mailbox", "output": text, "kind": "delegation"}})
+            server.call("turn/start", params)
         return DELIVERED, ""
     except Declined as error:                               # the server answered: the message was not taken
         return REFUSED, str(error)
@@ -339,8 +345,10 @@ class Server:
         try:
             self._handshake()
             threading.Thread(target=self._read, name="codex-server-reader", daemon=True).start()
-            self.call("initialize", {"clientInfo": {"name": "agent-mailbox", "title": "agent mailbox", "version": "1"},
+            hello = self.call("initialize", {"clientInfo": {"name": "agent-mailbox", "title": "agent mailbox", "version": "1"},
                                      "capabilities": {"experimentalApi": True}})
+            found = re.search(r"/(\d+)\.(\d+)\.(\d+)", str((hello or {}).get("userAgent")))
+            self.version = tuple(map(int, found.groups())) if found else (0,)
             self._send(1, json.dumps({"method": "initialized"}).encode())
             return self
         except BaseException:

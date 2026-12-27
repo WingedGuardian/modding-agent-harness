@@ -216,7 +216,8 @@ FAKE = textwrap.dedent('''
         if row["method"] == "turn/start" and mode == "gone": sys.exit(0)
         frame(1, json.dumps({"method": "noise", "params": {"x": "y" * 300}}).encode())
         frame(9, b"still there")
-        answer = {"id": row["id"], "result": {"echo": row["method"], "long": "z" * 70000}}
+        answer = {"id": row["id"], "result": {"echo": row["method"], "long": "z" * 70000,
+                                              "userAgent": "agent-mailbox/" + (sys.argv[3] or "none") + " (Windows)"}}
         if row["method"] == "turn/start" and mode == "decline":
             answer = {"id": row["id"], "error": {"code": -32600, "message": "thread not found: x"}}
         data = json.dumps(answer).encode()
@@ -231,15 +232,15 @@ class HandingAMessageOver(CodexHome):
         self.fake.write_text(FAKE, encoding="utf-8")
         self.patch("program", lambda pid: "C:/codex.exe" if pid else None)
 
-    def give(self, mode, text="hello", shared=True, pid=10):
+    def give(self, mode, text="hello", shared=True, pid=10, version="0.179.0", parts=()):
         real = subprocess.Popen
         started = []
 
         def popen(command, **kw):
             started.append((command, kw))
-            return real([sys.executable, str(self.fake), mode, str(self.seen)], **kw)
+            return real([sys.executable, str(self.fake), mode, str(self.seen), version], **kw)
         with mock.patch.object(codex.subprocess, "Popen", popen):
-            answer = codex.deliver(codex.Conversation(ONE, pid, shared), text)
+            answer = codex.deliver(codex.Conversation(ONE, pid, shared), text, *parts)
         self.started = started
         return answer
 
@@ -256,6 +257,22 @@ class HandingAMessageOver(CodexHome):
         command, options = self.started[0]
         self.assertEqual(command, ["C:/codex.exe", "app-server", "proxy"])
         self.assertEqual(options["creationflags"], NO_WINDOW)
+
+    def test_only_the_agent_is_told_how_to_treat_the_message_where_codex_can_do_that(self):
+        parts = ("Message from x:\n> hi", "Act on it now.")
+        for version in ("0.180.0", "0.181.2", "1.0.0"):
+            with self.subTest(version):
+                self.give("ok", "all of it", version=version, parts=parts)
+                sent = self.rows()[-1]["params"]
+                self.assertEqual(sent["toolOutput"]["output"], parts[0])
+                self.assertEqual(sent["additionalContext"], {"agent_mailbox": {"value": parts[1], "kind": "application"}})
+
+    def test_an_older_codex_or_one_that_does_not_say_gets_it_all_in_one_text(self):
+        for version in ("0.179.0", "0.9.0", ""):
+            with self.subTest(version):
+                self.give("ok", "all of it", version=version, parts=("shown", "rule"))
+                sent = self.rows()[-1]["params"]
+                self.assertEqual((sent["toolOutput"]["output"], "additionalContext" in sent), ("all of it", False))
 
     def test_a_refusal_says_why_and_the_message_was_not_taken(self):
         self.assertEqual(self.give("decline"), (codex.REFUSED, "thread not found: x"))
