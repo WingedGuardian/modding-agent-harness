@@ -90,3 +90,9 @@ checks and writes through the exclusive handle, and uses no-clobber handle
 renames to retain new fixtures in a same-volume journal. An interrupted write
 without verified publication evidence may require operator reconciliation.
 The portable lifecycle can be tested independently of the filesystem backend.
+
+The launch queue's declared-file journal copies and verifies payloads in fixed-size
+chunks. File size alone does not prevent backup, sealing, or byte-for-byte rollback.
+Each journal version still takes disk space. When a separate writer has changed the
+live file after sealing, automatic three-way text merging is limited to 64 MiB per
+version. Larger conflicts keep the live file and the journal copies for recovery.
