@@ -17,6 +17,10 @@ import json, sys
 log = open(sys.argv[1], "a", encoding="utf-8")
 print(json.dumps({"argv": sys.argv[2:]}), file=log, flush=True)
 n = 0
+if DIES and open(sys.argv[1], encoding="utf-8").read().count("argv") == 1:           # the first one ends while its message is given
+    sys.stdin.readline()
+    print(json.dumps({"n": 1, "session": "ses_root00001", "text": "FIRST", "rule": "RULE"}), flush=True)
+    sys.exit()
 for line in sys.stdin:
     row = json.loads(line); print(json.dumps(row), file=log, flush=True)
     if ("active" in row and n == 0) or ("ack" in row and n < int(GIVES)):
@@ -30,6 +34,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 const { createMailbox } = await import(pathToFileURL(process.argv[2]))
 const setup = JSON.parse(process.argv[3]), prompts = []
+let clock = 0
 const parents = { ses_child0001: "ses_root00001" }
 const client = { session: {
   get: async ({ path }) => setup.lost === "error" ? { error: { name: "x" } } : setup.lost ? Promise.reject(new Error("x"))
@@ -37,6 +42,10 @@ const client = { session: {
   // As measured in 1.18.34: it answers 204 whatever comes of the prompt; the message is in the session once chat.message ran.
   promptAsync: async x => {
     prompts.push(x)
+    if (setup.dies && prompts.length === 1) {
+      await new Promise(r => setTimeout(r, 150))                          // its end is noticed; the user types meanwhile
+      await hooks["chat.message"]({ sessionID: x.path.id, agent: "build", model }, { parts: [] })
+    }
     if (setup.throws) throw new Error("gone")
     if (setup.error) return { error: { name: "x" } }
     if (setup.fails || setup.trouble) await hooks.event({ event: { type: "session.error", properties: { sessionID: x.path.id, error: {} } } })
@@ -45,7 +54,7 @@ const client = { session: {
   },
 } }
 if (setup.badStream) (await import("node:net")).Socket.prototype.setEncoding = () => { throw new Error("stream") }
-const hooks = await createMailbox({ argv: ["opencode", ...(setup.argv ?? [])], arrivesMs: 300 })({ client })
+const hooks = await createMailbox({ argv: ["opencode", ...(setup.argv ?? [])], arrivesMs: 300, ...(setup.dies ? { now: () => (clock += 120_000) } : {}) })({ client })
 await hooks.config({ mcp: setup.mcp })
 const model = { providerID: "p", modelID: "m" }
 await hooks["chat.message"]({ sessionID: "ses_child0001", agent: "explore", model })
@@ -74,7 +83,7 @@ class ThePlugin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             gives = setup.pop("gives", 1)
-            (base / "carry.py").write_text(CARRY.replace("GIVES", str(gives)), encoding="utf-8")
+            (base / "carry.py").write_text(CARRY.replace("GIVES", str(gives)).replace("DIES", str(bool(setup.get("dies")))), encoding="utf-8")
             setup["last"] = '"ack": {}'.format(gives)
             (base / "driver.mjs").write_text(DRIVER, encoding="utf-8")
             log = base / "log"
@@ -126,6 +135,12 @@ class ThePlugin(unittest.TestCase):
     def test_a_program_whose_output_cannot_be_read_does_not_disturb_the_users_message(self):
         out, _ = self.run_plugin(badStream=True, quiet=True)
         self.assertEqual(out["prompts"], [])
+
+    def test_the_answer_for_a_carrier_that_ended_does_not_go_to_the_next_one(self):
+        """Every carrier counts from 1: its own first message would be settled by an answer about another."""
+        out, rows = self.run_plugin(dies=True, silent=True)
+        self.assertEqual([prompt["body"]["parts"][0]["text"] for prompt in out["prompts"]], ["FIRST", "MAILBOX. caf\u00e9"])
+        self.assertEqual([row for row in rows if "ack" in row], [{"ack": 1, "ok": None}])
 
     def test_a_carrier_that_starts_again_is_told_when_each_session_was_used(self):
         _, rows = self.run_plugin()

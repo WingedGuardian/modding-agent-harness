@@ -18,7 +18,7 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
     let expected = null                                 // the message that is being given: { session, text, over, trouble }
     const active = (id, s) => tell({ active: id, title: s.title, state: s.state, used: s.used })
 
-    const tell = row => { try { child?.stdin.write(JSON.stringify(row) + "\n") } catch { /* its exit is handled below */ } }
+    const tell = (row, to = child) => { try { to?.stdin.write(JSON.stringify(row) + "\n") } catch { /* its exit is handled below */ } }
 
     // A subagent's session belongs to the one that started it: that is the conversation the user sees. "": not known.
     async function root(id) {
@@ -39,9 +39,12 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
     // 1.18.34). So a message counts as given once it shows up in the session, as not given when OpenCode refuses it, and
     // otherwise as not known: it is given again later, marked as a possible repeat. An error the session reports in
     // between can belong to the turn that was running; only after a second one in a row the agent is taken to be gone.
-    async function give(row) {
+    // KNOWN LIMIT: it shows up in the chat.message hook. Another plugin's hook that throws after this one could still make
+    // OpenCode drop it, and nothing would notice. A prompt sent this way also has no model variant (not in the V1 call).
+    // The answer goes to the carrier that asked (FROM): each one counts its messages from 1.
+    async function give(row, from) {
       const known = sessions.get(row.session)
-      if (!known) return tell({ ack: row.n, ok: false })
+      if (!known) return tell({ ack: row.n, ok: false }, from)
       const mine = { session: row.session, text: row.text, trouble: false }
       let timer
       const seen = new Promise(over => {
@@ -63,7 +66,7 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
       if (expected === mine) expected = null
       known.troubles = !ok && mine.trouble ? (known.troubles ?? 0) + 1 : 0
       if (known.troubles > 1) known.agent = known.model = undefined        // next time OpenCode's own choice
-      tell({ ack: row.n, ok })
+      tell({ ack: row.n, ok }, from)
     }
 
     function start() {
@@ -87,7 +90,7 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
           for (const line of lines) {
             let row
             try { row = JSON.parse(line) } catch { continue }
-            if (row && typeof row.session === "string" && typeof row.text === "string" && typeof row.rule === "string") give(row)
+            if (row && typeof row.session === "string" && typeof row.text === "string" && typeof row.rule === "string") give(row, mine)
           }
         })
         mine.unref?.()

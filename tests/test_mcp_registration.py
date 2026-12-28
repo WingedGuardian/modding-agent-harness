@@ -166,7 +166,9 @@ class OpenCode(Base):
         (self.root / "opencode.json").write_text('{"model": "x"}')
         self.assertEqual(self.add("opencode"), [str(self.root / self.FILE)])
         self.assertEqual(json.loads((self.root / self.FILE).read_text(encoding="utf-8")),
-                         {"mcp": {"agent-mailbox": {"type": "local", "command": [CMD] + ARGS, "enabled": True}}})
+                         {"$schema": "https://opencode.ai/config.json",
+                          "mcp": {"agent-mailbox": {"type": "local", "command": [CMD] + ARGS, "enabled": True}}})
+        self.assertTrue((self.root / self.FILE).read_text(encoding="utf-8").startswith('{\n  "$schema"'))   # as OpenCode puts it
         self.assertEqual(self.add("opencode"), [])
         self.assertEqual(reg.check(self.root, "opencode", "agent-mailbox", "new", ARGS, self.state), "outdated")
         self.remove("opencode")
@@ -193,6 +195,15 @@ class OpenCode(Base):
         self.assertEqual(reg.add(self.root, "opencode", "agent-mailbox", "new", ARGS, self.state), [str(self.root / self.FILE)])
         entry = json.loads((self.root / self.FILE).read_text())["mcp"]["agent-mailbox"]
         self.assertEqual((entry["command"][0], entry["enabled"]), ("new", False))       # brought up to date, still off
+        for number, switch in enumerate((True, None)):                                  # on again, or the switch taken out
+            data = json.loads((self.root / self.FILE).read_text())
+            data["mcp"]["agent-mailbox"].pop("enabled")
+            data["mcp"]["agent-mailbox"].update({} if switch is None else {"enabled": switch})
+            (self.root / self.FILE).write_text(json.dumps(data))
+            command = "newer{}".format(number)
+            self.assertEqual(reg.add(self.root, "opencode", "agent-mailbox", command, ARGS, self.state), [str(self.root / self.FILE)])
+            entry = json.loads((self.root / self.FILE).read_text())["mcp"]["agent-mailbox"]
+            self.assertEqual((entry["command"][0], entry["enabled"]), (command, True))
         self.remove("opencode")
         self.assertNotIn("agent-mailbox", (self.root / self.FILE).read_text() if (self.root / self.FILE).exists() else "")
 

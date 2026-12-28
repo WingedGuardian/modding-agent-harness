@@ -41,8 +41,7 @@ CLAUDE_FILES = (".mcp.json", ".claude/settings.local.json")
 CODEX_FILE = ".codex/config.toml"
 ANTIGRAVITY_FILE = ".agents/mcp_config.json"
 OPENCODE_FILE = ".opencode/opencode.json"      # read beside the project's own opencode.json(c), which stays untouched
-
-
+OPENCODE_SCHEMA = "https://opencode.ai/config.json"
 ONE_FILE = {"antigravity": ANTIGRAVITY_FILE, "opencode": OPENCODE_FILE}
 
 
@@ -170,8 +169,9 @@ def _servers(mcp, rel, agent=""):
 
 
 def _same(present, entry) -> bool:
-    """OpenCode has a switch in the entry itself: switched off by the user, it is still the entry this tool writes."""
-    if isinstance(present, dict) and present.get("enabled") is False and "enabled" in entry:
+    """OpenCode has a switch in the entry itself, which is the user's: off, on again or taken out (which means on), it is
+    still the entry this tool writes."""
+    if isinstance(present, dict) and "enabled" in entry and isinstance(present.get("enabled", True), bool):
         present = dict(present, enabled=entry["enabled"])
     return present == entry
 
@@ -186,6 +186,8 @@ def _json_plan(root: Path, state, agent, name, rel, entry):
     """-> (changes, status) for the entry in one JSON file; status is ok | missing | outdated | different."""
     raw = _read(root / rel)
     config = _load_json(raw, rel)
+    if raw is None and agent == "opencode":                 # OpenCode adds this line itself to a file without it, and
+        config = {"$schema": OPENCODE_SCHEMA}               # then the file would no longer be as this tool left it
     present = _servers(config, rel, agent).get(name)
     if _same(present, entry):
         return [], "ok"
