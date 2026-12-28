@@ -89,6 +89,11 @@ file) is an append-only `<session id>.ledger.jsonl`: one sentence per agreed ite
 counted. Give the hooks their own entries; on Codex set `additionalContextLimit` to about 4000. Only regular files
 whose real path is inside the workspace are read or written. OpenCode is not covered yet.
 
+`modding_harness/shared_claims.py` (a toolkit gives it an entry point, `tools/shared_claims.py`) is the launch queue: a
+session claims two slots before it starts a game or changes shared settings, and every other session waits. All toolkits
+on a PC use one ledger without any setup, `shared-claims.json` in `%LOCALAPPDATA%/modding-agent-harness/shared-claims/`
+(`~/.local/share/...` elsewhere); `machine-ledger.json` there, a conf file or `SHARED_CLAIMS_LEDGER` name another.
+
 `python -B modding_harness/find_session.py "<what was discussed>"` finds the past Claude Code or Codex session
 where something was discussed, down to the passage. The search is obra/episodic-memory (MIT, local embeddings),
 installed separately; this is the glue around it. It resolves the index directory itself (`EPISODIC_MEMORY_CONFIG_DIR`,
