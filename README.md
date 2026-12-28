@@ -80,7 +80,8 @@ PATH yourself. If the install folder moves, the script says so and starts nothin
 ledger across context compaction for Claude Code and Codex, in `.agent-sessions/` (outside the guarded
 `.modding-agent-harness/`; toolkits gitignore it). Register `prompt` on UserPromptSubmit: a session's first prompt
 becomes `<session id>.md`, its origin (2 KiB cap, exclusive create), and every prompt then carries a one-line ledger
-inventory plus the open rows (1.5 KiB; nothing at all while the ledger is empty). Register `session-start` on
+inventory plus the open rows (1.5 KiB). Using the ledger is not optional: until the session has set a mission, every
+prompt and the session start say that it is required, with the command. Register `session-start` on
 SessionStart: both hosts run it with source `compact` after compaction, and it prints the origin and the whole open
 ledger with the exact commands. The ledger (`modding_harness/ledger.py add|update|mission|list`, runnable as a plain
 file) is an append-only `<session id>.ledger.jsonl`: one sentence per agreed item, an id, a status

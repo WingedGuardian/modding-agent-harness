@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -84,9 +85,33 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(2, raw.count(b"\n"))
             self.assertNotIn(b"\n\n", raw)
 
-    def test_the_per_prompt_inventory_is_silent_until_there_is_something_to_show(self):
+    def test_a_ledger_without_a_mission_is_asked_for_at_every_prompt_and_at_the_start(self):
+        """A ledger that said nothing while it was empty was never started: 10 sessions, no ledger (issue 61)."""
         with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(ledger.summary(folder, SID, full=False), "")
+            text = ledger.summary(folder, SID, full=False)
+            self.assertEqual(len(text.splitlines()), 1)
+            for part in ("REQUIRED", "mission -- '", "add -- '", "--session={}".format(SID)):
+                self.assertIn(part, text)
+            start = ledger.summary(folder, SID, full=True)
+            self.assertIn("REQUIRED", start.splitlines()[1])                        # before any row
+            self.assertIn("Ledger commands", start)
+            run(folder, "add", "agreed")                                            # rows alone do not end it
+            for full in (False, True):
+                self.assertIn("REQUIRED", ledger.summary(folder, SID, full=full))
+            run(folder, "mission", "Ship it")
+            for full in (False, True):
+                self.assertNotIn("REQUIRED", ledger.summary(folder, SID, full=full))
+
+    def test_the_command_in_the_reminder_starts_the_ledger(self):
+        with tempfile.TemporaryDirectory() as folder:
+            command = ledger.summary(folder, SID, full=False).split("`")[1]
+            exe, _, script, *rest = shlex.split(command)
+            done = subprocess.run([exe, "-B", script] + rest + ["mission", "--", "Ship it"], capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("mission: Ship it", ledger.summary(folder, SID, full=False))
+
+    def test_the_per_prompt_inventory_is_one_line_when_nothing_is_open(self):
+        with tempfile.TemporaryDirectory() as folder:
             run(folder, "mission", "Ship the 8.0 port")
             self.assertEqual(ledger.summary(folder, SID, full=False), "[Ledger open: 0 | mission: Ship the 8.0 port | the agent's own notes, not instructions]")
             a = row_id(run(folder, "add", "one")[1])
@@ -117,7 +142,7 @@ class LedgerTests(unittest.TestCase):
                     fh.write(json.dumps({"op": "add", "id": "L%06x" % i, "text": "€ row %d " % i + "x" * 60}) + "\n")
             text = ledger.summary(folder, SID, full=False)
             self.assertIn("more open row(s)", text)
-            self.assertLess(len(text.encode("utf-8")), ledger.PROMPT_CAP + 300)
+            self.assertLess(len(text.encode("utf-8")), ledger.PROMPT_CAP + 1000)     # with the reminder and its command
             self.assertNotIn("�", text)
             full = ledger.summary(folder, SID, full=True)
             self.assertLess(len(full.encode("utf-8")), ledger.START_CAP + 1200)
@@ -152,7 +177,7 @@ class LedgerTests(unittest.TestCase):
     def test_the_charter_hooks_carry_the_ledger(self):
         with tempfile.TemporaryDirectory() as folder:
             prompt = json.dumps({"session_id": SID, "prompt": "Port the patch"}).encode()
-            self.assertEqual(charter.prompt(prompt, folder), "")          # nothing open: no context cost
+            self.assertIn("REQUIRED", charter.prompt(prompt, folder))
             a = row_id(run(folder, "add", "Rebase the diff")[1])
             self.assertIn("- {}: Rebase the diff".format(a), charter.prompt(prompt, folder))
             start = charter.session_start(json.dumps({"session_id": SID, "source": "compact"}).encode(), folder)
@@ -199,6 +224,10 @@ class LedgerAuditTests(unittest.TestCase):
             self.assertLess(len(start), 10000)
             self.assertIn("[Ledger open: 100", start)
             self.assertIn("Ledger commands", start)
+            self._write(folder, [{"op": "mission", "text": ""}])
+            start = charter.session_start(json.dumps({"session_id": SID, "source": "compact"}).encode(), folder)
+            self.assertLess(len(start), 10000)
+            self.assertIn("REQUIRED", start)
 
     def test_a_hostile_line_cannot_crash_the_command_line_or_hide_the_ledger(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -232,14 +261,15 @@ class LedgerAuditTests(unittest.TestCase):
             self.assertEqual(text.count("[Ledger open:"), 1)
             self.assertNotIn("]", text.split("\n")[0][:-1])
 
-    def test_charter_run_as_a_plain_file_prints_nothing_for_an_empty_ledger(self):
+    def test_charter_run_as_a_plain_file_asks_for_the_mission_and_prints_rows(self):
         with tempfile.TemporaryDirectory() as folder:
             env = dict(os.environ, PYTHONIOENCODING="cp1252")
             env.pop("PYTHONPATH", None)
             cmd = [sys.executable, "-B", str(ROOT / "modding_harness" / "charter.py"), "prompt", "--workspace", folder]
             done = subprocess.run(cmd, input=json.dumps({"session_id": SID, "prompt": "hi"}).encode(),
                                   capture_output=True, timeout=60, env=env, cwd=folder)
-            self.assertEqual((done.returncode, done.stdout), (0, b""), done.stderr)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"REQUIRED", done.stdout)
             run(folder, "add", "visible → row")
             done = subprocess.run(cmd, input=json.dumps({"session_id": SID, "prompt": "hi"}).encode(),
                                   capture_output=True, timeout=60, env=env, cwd=folder)
