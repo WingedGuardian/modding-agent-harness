@@ -1,8 +1,10 @@
 """Declared-files backup and restore for any test runner the launch queue serves."""
+import json
 import os
 import stat
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 
 from unittest import mock
@@ -161,6 +163,33 @@ class DeclaredFilesCases(unittest.TestCase):
         self.assertIn("changed while being preserved", report["kept"][str(self.config)])
         self.assertEqual(self.config.read_bytes(), b"test")
         self.assertEqual(list(self.config.parent.glob(".*.restore-*")), [])
+
+    def test_a_file_above_64_mib_is_kept_and_put_back(self):
+        """Until streaming, 64 MiB was the most a declared file could have, and the run was refused (#53)."""
+        big, size = self.root / "live/large.bin", 65 * 1024**2
+        with big.open("wb") as stream:
+            stream.write(b"original")
+            stream.truncate(size)
+        before = declared_context.durable.digest(big)
+        context = self.capture([big])
+        with big.open("r+b") as stream:
+            stream.write(b"the test")
+        context.seal()
+        self.assertEqual(context.restore()["restored"], [str(big)])
+        self.assertEqual((big.stat().st_size, declared_context.durable.digest(big)), (size, before))
+
+    def test_a_journal_the_code_before_streaming_wrote_is_restored(self):
+        """An update between a run and its restore must not strand the run's files. The layout is that of core 6d11bb7."""
+        test, folder, name = YAML.replace(b"true", b"false"), self.root / "journal", str(self.config)
+        self.config.write_bytes(test)
+        folder.mkdir()
+        (folder / "0000.original").write_bytes(YAML)
+        (folder / "0000.published").write_bytes(test)
+        (folder / "manifest.json").write_text(json.dumps({"files": [{"original": sha256(YAML).hexdigest(), "path": name}],
+                                                          "owner": "owner", "run": "run-1", "version": 1}) + "\n")
+        (folder / "sealed.json").write_text(json.dumps({"files": [{"path": name, "published": sha256(test).hexdigest()}]}) + "\n")
+        self.assertEqual(DeclaredFiles(folder).restore()["restored"], [name])
+        self.assertEqual(self.config.read_bytes(), YAML)
 
     def test_untouched_files_are_left_alone(self):
         context = self.capture()
