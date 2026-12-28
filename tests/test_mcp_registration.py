@@ -190,8 +190,34 @@ class OpenCode(Base):
         self.assertEqual(reg.check(self.root, "opencode", "agent-mailbox", CMD, ARGS, self.state), "ok")
         self.assertEqual(self.add("opencode"), [])
         self.assertIs(json.loads((self.root / self.FILE).read_text())["mcp"]["agent-mailbox"]["enabled"], False)
+        self.assertEqual(reg.add(self.root, "opencode", "agent-mailbox", "new", ARGS, self.state), [str(self.root / self.FILE)])
+        entry = json.loads((self.root / self.FILE).read_text())["mcp"]["agent-mailbox"]
+        self.assertEqual((entry["command"][0], entry["enabled"]), ("new", False))       # brought up to date, still off
         self.remove("opencode")
         self.assertNotIn("agent-mailbox", (self.root / self.FILE).read_text() if (self.root / self.FILE).exists() else "")
+
+
+class EveryHost(Base):
+    def test_removed_after_an_edit_of_the_users_and_an_update_leaves_the_edit_and_no_entry(self):
+        """The file as it was before the update holds this tool's own entry: it is no original to go back to."""
+        files = {"claude": ".mcp.json", "antigravity": ".agents/mcp_config.json", "opencode": ".opencode/opencode.json",
+                 "codex": ".codex/config.toml"}
+        for host, rel in files.items():
+            with self.subTest(host):
+                self.add(host)
+                path = self.root / rel
+                if host == "codex":
+                    path.write_text(path.read_text(encoding="utf-8") + '\n[mcp_servers.mine]\ncommand = "x"\n', encoding="utf-8")
+                else:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    data["mcp" if host == "opencode" else "mcpServers"]["mine"] = {"command": "x"}
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                reg.add(self.root, host, "agent-mailbox", "new", ARGS, self.state)
+                self.assertIn("new", path.read_text(encoding="utf-8"))
+                reg.remove(self.root, host, "agent-mailbox", "new", ARGS, self.state)
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("mine", text)
+                self.assertNotIn("agent-mailbox", text)
 
 
 class Codex(Base):

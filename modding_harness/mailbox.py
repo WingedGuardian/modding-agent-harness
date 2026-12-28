@@ -19,6 +19,7 @@ Store (per user, outside every install; MODDING_HARNESS_MAILBOX_DIR overrides it
         read/<name>/*.json      read messages, deleted READ_KEEP_DAYS after reading
         unreadable/<name>/      message files that could not be parsed, set aside by `read` (kept)
         handed/<name>/*.json    messages handed to a host that has not shown them yet
+        hosts/<pid>-<pid>.json  the sessions open in one OpenCode window (opencode_sessions), while its plugin runs
         wake/<name>.json        when mail was handed to that session (the limits);
                                 .lock guards it, .waiter is held by the one process waiting for its mail,
                                 .turn names the newest turn's waiter; wake/OFF turns this off for everyone
@@ -27,8 +28,9 @@ deleted after READ_KEEP_DAYS, and a stopped session's record with no unread mail
 joined or stopped (BARE_KEEP_DAYS for one nobody can have meant: see prune). Unread mail is kept.
 
 The per-prompt notice (`notice`, run from a host's prompt hook) finds the hook's own session by the host's id for
-the conversation (Claude Code: CLAUDE_CODE_SESSION_ID; Codex and Antigravity: the id in every tool call's _meta), else
-by the host process both share. One Codex or Antigravity process can host many conversations, so a session recorded
+the conversation (Claude Code: CLAUDE_CODE_SESSION_ID; Codex and Antigravity: the id in every tool call's _meta;
+OpenCode: an argument its plugin adds), else by the host process both share. One Codex, Antigravity or OpenCode process
+can host many conversations, so a session recorded
 under another conversation is never matched by process.
 
 How a message reaches a session, by host:
@@ -37,6 +39,7 @@ How a message reaches a session, by host:
 - Claude Code: `wait --deliver`, started by a turn-end hook, prints it (exit WAKE_EXIT), which starts a turn or reaches
   the running one.
 - Antigravity: a command the agent runs in the background (`wait-as`) sends it with Antigravity's own `agentapi`.
+- OpenCode: a plugin inside it (agent_mailbox.mjs) starts `carry`, which hands each open session its mail.
 - Any other host is told at its next turn that it has mail.
 At most WAKE_CAP deliveries per window and WAKE_DAY_CAP per day to one session, so two agents cannot answer each other
 without end. `mailbox.py wake off` (the file wake/OFF) or MODDING_HARNESS_MAILBOX_WAKE=off turns delivery off.
@@ -447,7 +450,8 @@ class Mailbox:
             return
         for path in (self.base / "sessions").glob("*.json"):
             rec = _read_json(path) or {}
-            if rec.get("host") == "opencode" and not rec.get("session_id") and rec.get("host_process") == process \
+            if rec.get("host") == "opencode" and not rec.get("session_id") and rec.get("left") is not True \
+                    and rec.get("host_process") == process \
                     and self.live(path.stem):
                 rec["session_id"] = session_id
                 _write_json(path, rec)
@@ -570,7 +574,7 @@ class Mailbox:
 
     def _name_conversation(self, row) -> str:
         base = row["host"] + "-" + (slug(row["title"])[:30].strip("-") if re.search("[a-z0-9]", row["title"], re.I) else
-                           row["thread"][-8:])
+                           row["thread"][-8:].lower())      # an OpenCode id has capitals, a name has none
         for number in range(1, 100):
             name = base if number == 1 else "{}-{}".format(base, number)
             try:
@@ -715,7 +719,8 @@ class Mailbox:
         elif live:
             why, until = self.unreachable(to), time.monotonic() + SEND_WAIT_S
             while not why and time.monotonic() < until:
-                if not (inbox / (stamp + ".json")).exists():
+                # Not "gone from the inbox": it is out of there while it is being given, and may come back.
+                if (self.base / "read" / to / (stamp + ".json")).exists():
                     return "Delivered to {0}: it is working on it now. Its answer comes to you as a message.".format(to)
                 time.sleep(0.1)
             return ("Sent to {}: it is in that session's inbox and not read yet. {} Report it as sent, not as read, "
@@ -1402,6 +1407,9 @@ class Session:
         # Codex or Antigravity process can host several conversations.
         prev = self.box.record(name) or {}
         sid = meta.get("session_id")
+        if prev.get("session_id") != sid and self.box._carried(prev):
+            stack.__exit__(None, None, None)                # its lock is free, but the session is open and gets its mail
+            raise Refused("{} is the name of a session that is open; pick another name".format(name))
         same = bool(sid) and prev.get("session_id") == sid and prev.get("host") == str(meta.get("host") or "")
         about = one_line(meta.get("about") or (prev.get("about") if same else ""), MAX_ABOUT)
         token = (prev.get("token") if same and isinstance(prev.get("token"), str) else None) \

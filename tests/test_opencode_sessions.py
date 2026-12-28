@@ -234,6 +234,80 @@ class CarryingMail(OpenCodeCase):
         carrier.look()
         self.assertIn("it may be a repeat", self.given[0][1])
 
+    def test_a_name_is_not_taken_from_an_open_session_that_does_not_hold_its_lock(self):
+        """The window's one server holds the name of the session that called last, so the other names look free."""
+        server = self.server()
+        server.call("sessions", {"_session": ONE})
+        server.call("sessions", {"_session": TWO})
+        carrier = self.carrier()
+        for sid in (TWO, ONE):
+            carrier.told({"active": sid, "title": "", "state": "idle"})
+        carrier.look()
+        with self.assertRaises(mailbox.Refused):
+            server.call("join", {"name": "opencode-skyrim", "_session": TWO})
+        self.assertEqual(self.box.record("opencode-skyrim")["session_id"], ONE)
+        self.assertIn("opencode-skyrim", server.call("sessions", {"_session": ONE}))        # its own session may
+        self.assertEqual(server.session.name, "opencode-skyrim")
+
+    def test_a_name_that_was_left_is_not_bound_to_a_session(self):
+        self.server()
+        path = self.box.base / "sessions" / "opencode-skyrim.json"
+        path.write_text(json.dumps(dict(self.box.record("opencode-skyrim"), left=True, renamed_to="other")), encoding="utf-8")
+        carrier = self.carrier()
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        self.assertIsNone(self.box.record("opencode-skyrim")["session_id"])
+
+    def test_a_carrier_that_starts_again_does_not_take_a_session_back_from_another_window(self):
+        other = {"pid": 4241, "start": "ft:2"}
+        self.running.append(other)
+        second = self.carrier(other)
+        second.told({"active": ONE, "title": "", "state": "idle", "used": time.time()})
+        second.look()
+        again = self.carrier()                              # its plugin repeats the sessions it knows
+        again.told({"active": ONE, "title": "", "state": "idle", "used": time.time() - 600})
+        again.look()
+        self.assertEqual(opencode_sessions.open_sessions(self.box.base)[ONE]["process"], other)
+
+    def test_a_time_that_cannot_be_is_the_present(self):
+        for used in ("x", -1, True, time.time() + 9999, float("nan"), None):
+            carrier = self.carrier()
+            carrier.told({"active": ONE, "title": "", "state": "idle", "used": used})
+            self.assertLess(abs(carrier.sessions[ONE]["used"] - time.time()), 5, used)
+
+    def test_a_carrier_that_ends_late_leaves_the_file_of_the_one_after_it(self):
+        first = self.carrier()
+        first.told({"active": ONE, "title": "", "state": "idle"})
+        first.look()
+        self.running.append({"pid": 77, "start": "ft:7"})
+        with mock.patch.object(os, "getpid", return_value=77):
+            second = self.carrier()
+            second.told({"active": ONE, "title": "", "state": "idle"})
+            second.look()
+        first.close()
+        self.assertIn(ONE, opencode_sessions.open_sessions(self.box.base))
+
+    def test_delivered_is_said_only_once_the_message_is_in_the_session(self):
+        """A message that was taken out to be given, and came back, has not arrived."""
+        self.server()
+        carrier, self.takes = self.carrier(), None
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        give, during = carrier.give, []
+
+        def slow(session, mail):
+            time.sleep(0.5)                                 # long enough for the sender to look
+            return give(session, mail)
+        carrier.give = slow
+        with mock.patch.object(mailbox, "SEND_WAIT_S", 1):
+            thread = threading.Thread(target=lambda: during.append(self.alice.send("opencode-skyrim", "hello")))
+            thread.start()
+            while thread.is_alive():
+                carrier.look()
+                time.sleep(0.02)
+        self.assertNotIn("Delivered", during[0])
+        self.assertIn("not read yet", during[0])
+
     def test_a_deleted_session_gets_nothing(self):
         self.server().call("sessions", {"_session": ONE})
         carrier = self.carrier()
@@ -275,6 +349,16 @@ class ListedAndReached(OpenCodeCase):
         self.assertEqual([sid for sid, _ in self.given], [TWO])
         self.assertIn('opencode-write-the-docs = "Write the docs" - idle', self.listed())
 
+    def test_a_session_without_a_title_is_reached_by_its_conversation_id(self):
+        """The name made for it comes from the id, which has capitals; a mailbox name has none."""
+        carrier = self.carrier()
+        carrier.told({"active": ONE, "title": "", "state": "idle"})
+        carrier.look()
+        self.alice.send(ONE, "hello")
+        carrier.look()
+        self.assertEqual([sid for sid, _ in self.given], [ONE])
+        self.assertEqual(self.box.conversation("opencode", ONE)[0][0], "opencode-" + ONE[-8:].lower())
+
     def test_a_session_whose_window_was_opened_again_is_one_session_not_two(self):
         first = self.server()
         first.call("sessions", {"_session": ONE})
@@ -301,8 +385,10 @@ class ListedAndReached(OpenCodeCase):
         folder.mkdir(parents=True)
         (folder / "77.json").write_text(json.dumps({"process": {"pid": 77, "start": "ft:9"}, "sessions": {}}), encoding="utf-8")
         (folder / "78.json").write_text(json.dumps({"process": self.running[1], "sessions": {}}), encoding="utf-8")
+        (folder / "4242-79.json").write_text(json.dumps({"process": WINDOW, "carrier": {"pid": 79, "start": "ft:3"},
+                                                         "sessions": {}}), encoding="utf-8")       # only its carrier ended
         self.carrier().look()
-        self.assertEqual(sorted(path.name for path in folder.glob("*.json")), ["4242.json", "78.json"])
+        self.assertEqual(sorted(path.name for path in folder.glob("*.json")), ["4242-{}.json".format(os.getpid()), "78.json"])
 
     def test_without_the_plugin_the_sender_is_told(self):
         self.server()

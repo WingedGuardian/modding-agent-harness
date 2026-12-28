@@ -6,15 +6,16 @@ OpenCode's own `promptAsync`, which starts an idle session and joins a busy one 
 
 The plugin starts one `mailbox.py carry` for its window and talks to it in JSON lines:
 
-    plugin -> {"active": session, "title": ..., "state": "idle"|"busy"}   a turn of this session started
+    plugin -> {"active": session, "title": ..., "state": "idle"|"busy",   a turn of this session started, at this time
+               "used": seconds}                                           (also repeated to a carrier that starts later)
     plugin -> {"session": session, "title": ..., "state": ...}            its title or state changed
     plugin -> {"gone": session}                                           it was deleted
     carry  -> {"n": 1, "session": ..., "text": ..., "rule": ...}          give the session this; only the agent is to
                                                                           see the rule
     plugin -> {"ack": 1, "ok": true|false|null}                           it is in the session, or not, or not known
 
-The end of its input is the end of the window. While it runs, `<store>/hosts/<pid>.json` says which sessions are open,
-for `sessions` and for senders. A window opened on an earlier session tells nobody which one before the first turn there
+The end of its input is the end of the window. While it runs, `<store>/hosts/<window pid>-<own pid>.json` says which
+sessions are open, for `sessions` and for senders. A window opened on an earlier session tells nobody which one before the first turn there
 (measured: no event, no argument), so its mail waits until then.
 """
 from __future__ import annotations
@@ -40,7 +41,14 @@ STATES = ("idle", "busy")
 
 
 def _file(base, process) -> Path:
-    return Path(base) / "hosts" / "{}.json".format(int(process["pid"]))
+    """One file per carrier: one that ends late must not remove what the next one of its window wrote."""
+    return Path(base) / "hosts" / "{}-{}.json".format(int(process["pid"]), os.getpid())
+
+
+def _when(used) -> float:
+    """The time a session was used, as the plugin says it; now for anything that is no past time."""
+    now = time.time()
+    return float(used) if type(used) in (int, float) and 0 < used <= now + 1 else now
 
 
 def _runs(process) -> bool:
@@ -73,6 +81,7 @@ class Carrier:
         self.box, self.process, self.give = box, process, give
         self.sessions, self.active = {}, None
         self._held, self._refused, self._written = {}, {}, None
+        self._path = _file(box.base, process)
 
     def told(self, row) -> None:
         """One line from the plugin; anything else is ignored."""
@@ -85,7 +94,7 @@ class Carrier:
         sid = sid if used else row.get("session")
         if used or isinstance(sid, str) and sid in self.sessions:
             self.sessions[sid] = {"title": str(row.get("title") or "")[:200], "state": str(row.get("state") or ""),
-                                  "used": time.time() if used else self.sessions[sid]["used"]}
+                                  "used": _when(row.get("used")) if used else self.sessions[sid]["used"]}
             self.active = sid if used else self.active
 
     def _names(self) -> dict:
@@ -140,17 +149,17 @@ class Carrier:
             self.box._dir("hosts")
             if self._written is None:
                 self._remove_dead()
-            path = _file(self.box.base, self.process)
-            part = path.with_suffix(".part")
+            part = self._path.with_suffix(".part")
             part.write_text(text, encoding="utf-8")
-            durable.replace(part, path, self.box.base / "hosts" / "in-use")
+            durable.replace(part, self._path, self.box.base / "hosts" / "in-use")
             self._written = text
 
     def _remove_dead(self) -> None:
-        """The files of windows that were killed: a process identity never comes back."""
+        """The files of windows and carriers that were killed: a process identity never comes back."""
         for path in (self.box.base / "hosts").glob("*.json"):
             try:
-                if not _runs(json.loads(path.read_text(encoding="utf-8"))["process"]):
+                rec = json.loads(path.read_text(encoding="utf-8"))
+                if not (_runs(rec["process"]) and _runs(rec["carrier"])):
                     path.unlink()
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 continue
@@ -159,7 +168,7 @@ class Carrier:
         for name in list(self._held):
             self._release(name)
         try:
-            _file(self.box.base, self.process).unlink(missing_ok=True)
+            self._path.unlink(missing_ok=True)
         except OSError:
             pass
 

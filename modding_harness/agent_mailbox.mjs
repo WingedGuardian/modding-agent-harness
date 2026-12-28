@@ -15,7 +15,8 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
   return async ({ client }) => {
     const sessions = new Map(), roots = new Map()
     let entry = null, child = null, started = -Infinity, closed = false
-    let expected = null                                 // the message that is being given: { session, text, over }
+    let expected = null                                 // the message that is being given: { session, text, over, trouble }
+    const active = (id, s) => tell({ active: id, title: s.title, state: s.state, used: s.used })
 
     const tell = row => { try { child?.stdin.write(JSON.stringify(row) + "\n") } catch { /* its exit is handled below */ } }
 
@@ -35,17 +36,20 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
     }
 
     // OpenCode answers "accepted" before it has looked at the prompt, and drops one for an agent that is gone (measured,
-    // 1.18.34). So a message counts as given once it shows up in the session, as not given when the session reports an
-    // error first, and otherwise as not known.
+    // 1.18.34). So a message counts as given once it shows up in the session, as not given when OpenCode refuses it, and
+    // otherwise as not known: it is given again later, marked as a possible repeat. An error the session reports in
+    // between can belong to the turn that was running; only after a second one in a row the agent is taken to be gone.
     async function give(row) {
       const known = sessions.get(row.session)
       if (!known) return tell({ ack: row.n, ok: false })
+      const mine = { session: row.session, text: row.text, trouble: false }
       let timer
       const seen = new Promise(over => {
-        expected = { session: row.session, text: row.text, over }
+        mine.over = over
         timer = setTimeout(over, arrivesMs, null)
       })
-      let ok = false
+      expected = mine
+      let ok = null
       try {
         const answer = await client.session.promptAsync({
           path: { id: row.session },
@@ -53,11 +57,12 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
           body: { agent: known.agent, model: known.model,
                   parts: [{ type: "text", text: row.text }, { type: "text", text: row.rule, synthetic: true }] },
         })
-        if (!answer?.error) ok = await seen
-      } catch { /* not given */ }
+        ok = answer?.error ? false : await seen
+      } catch { /* no answer: it may have been taken */ }
       clearTimeout(timer)
-      expected = null
-      if (ok === false) known.agent = known.model = undefined   // perhaps gone: next time OpenCode's own choice
+      if (expected === mine) expected = null
+      known.troubles = !ok && mine.trouble ? (known.troubles ?? 0) + 1 : 0
+      if (known.troubles > 1) known.agent = known.model = undefined        // next time OpenCode's own choice
       tell({ ack: row.n, ok })
     }
 
@@ -70,25 +75,28 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
         mine = spawn(entry.command[0], [...entry.command.slice(1, at), "carry"], {
           stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: { ...process.env, ...entry.environment },
         })
-      } catch { return }                                // thrown from here it would stop the user's own message
+        const over = () => { if (child === mine) child = null }
+        mine.on("error", over)
+        mine.on("exit", over)
+        mine.stdin.on("error", () => {})
+        let rest = ""
+        mine.stdout.setEncoding("utf8")
+        mine.stdout.on("data", data => {
+          const lines = (rest + data).split("\n")
+          rest = lines.pop()
+          for (const line of lines) {
+            let row
+            try { row = JSON.parse(line) } catch { continue }
+            if (row && typeof row.session === "string" && typeof row.text === "string" && typeof row.rule === "string") give(row)
+          }
+        })
+        mine.unref?.()
+      } catch {                                        // thrown from here it would stop the user's own message
+        try { mine?.kill() } catch { /* it never ran */ }
+        return
+      }
       child = mine
-      const over = () => { if (child === mine) child = null }
-      mine.on("error", over)
-      mine.on("exit", over)
-      mine.stdin.on("error", () => {})
-      let rest = ""
-      mine.stdout.setEncoding("utf8")
-      mine.stdout.on("data", data => {
-        const lines = (rest + data).split("\n")
-        rest = lines.pop()
-        for (const line of lines) {
-          let row
-          try { row = JSON.parse(line) } catch { continue }
-          if (row && typeof row.session === "string" && typeof row.text === "string" && typeof row.rule === "string") give(row)
-        }
-      })
-      mine.unref?.()
-      for (const [id, s] of sessions) tell({ active: id, title: s.title, state: s.state })
+      for (const [id, s] of sessions) active(id, s)
     }
 
     return {
@@ -102,11 +110,12 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
         if (await root(id) !== id) return
         const s = sessions.get(id) ?? { title: "" }
         sessions.delete(id)                             // the one in use is the last one in the map
-        sessions.set(id, Object.assign(s, { agent: input.agent ?? s.agent, model: input.model ?? s.model, state: "busy" }))
+        sessions.set(id, Object.assign(s, { agent: input.agent ?? s.agent, model: input.model ?? s.model, state: "busy",
+                                              used: now() / 1000 }))
         if (!s.title) {
           try { s.title = (await client.session.get({ path: { id } }))?.data?.title ?? "" } catch { /* later */ }
         }
-        if (child) tell({ active: id, title: s.title, state: s.state })
+        if (child) active(id, s)
         else start()
       },
       "tool.execute.before": async (input, output) => {
@@ -115,7 +124,7 @@ export function createMailbox({ server = "agent-mailbox", argv = process.argv, n
       },
       event: async ({ event }) => {
         const p = event.properties ?? {}, id = p.sessionID ?? p.info?.id, s = sessions.get(id)
-        if (event.type === "session.error" && expected?.session === id) expected.over(false)
+        if (event.type === "session.error" && expected?.session === id) expected.trouble = true
         if (event.type === "session.deleted") {
           roots.delete(id)
           if (sessions.delete(id)) tell({ gone: id })

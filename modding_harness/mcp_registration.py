@@ -105,15 +105,18 @@ def _commit(root: Path, state: Path, agent, name, changes) -> list:
         if old.get("added") or facts.get("added"):          # what this tool added stays its own to remove
             facts = dict(facts, added=sorted(set(old.get("added", [])) | set(facts.get("added", []))))
         if old and old.get("after") == _sha(before):
-            first_sha, backup = old.get("before"), old.get("backup")
+            first_sha, backup, edited = old.get("before"), old.get("backup"), old.get("edited", False)
         else:
-            first_sha, backup = _sha(before), None
+            # Changed since our last write: these bytes hold our entry beside the user's change, so they are kept as a
+            # backup but are no original for a removal to go back to.
+            first_sha, backup, edited = _sha(before), None, bool(old)
             if before is not None:
                 backup = str(Path(state) / "config-backups" / "{}-{}".format(stamp, rel.replace("/", "_")))
                 _write(Path(backup), before)
         _write(path, after)
         _write(_receipt_path(state, agent, name, rel),
-               (json.dumps(dict(facts, path=str(path), before=first_sha, after=_sha(after), backup=backup),
+               (json.dumps(dict(facts, path=str(path), before=first_sha, after=_sha(after), backup=backup,
+                                edited=edited),
                            indent=1, sort_keys=True) + "\n").encode("utf-8"))
         done.append(str(path))
     return done
@@ -123,7 +126,7 @@ def _restore(root: Path, state: Path, agent, name, rel) -> bool:
     """Put back the original bytes when the file is exactly as our last write left it; True when that happened."""
     rec = _receipt(state, agent, name, rel)
     path = root / rel
-    if not rec or _sha(_read(path)) != rec.get("after"):
+    if not rec or rec.get("edited") or _sha(_read(path)) != rec.get("after"):
         return False
     if rec.get("before") is None:
         path.unlink(missing_ok=True)
@@ -173,6 +176,12 @@ def _same(present, entry) -> bool:
     return present == entry
 
 
+def _wrote(state, agent, name, rel, present) -> bool:
+    """PRESENT is what this tool wrote last, apart from the switch."""
+    entry = _receipt(state, agent, name, rel).get("entry")
+    return isinstance(entry, dict) and _same(present, entry)
+
+
 def _json_plan(root: Path, state, agent, name, rel, entry):
     """-> (changes, status) for the entry in one JSON file; status is ok | missing | outdated | different."""
     raw = _read(root / rel)
@@ -180,8 +189,10 @@ def _json_plan(root: Path, state, agent, name, rel, entry):
     present = _servers(config, rel, agent).get(name)
     if _same(present, entry):
         return [], "ok"
-    if present is not None and not (state is not None and _receipt(state, agent, name, rel).get("entry") == present):
+    if present is not None and not (state is not None and _wrote(state, agent, name, rel, present)):
         return [], "different"
+    if present is not None and "enabled" in entry:          # brought up to date; what the user switched off stays off
+        entry = dict(entry, enabled=present.get("enabled") is not False)
     config.setdefault(_key(agent), {})[name] = entry
     return [(rel, raw, _dump_json(config, raw), {"entry": entry})], "missing" if present is None else "outdated"
 
@@ -192,7 +203,7 @@ def _json_remove(root: Path, state: Path, agent, name, rel, entry) -> list:
     present = _servers(config, rel, agent).get(name)
     if present is None:
         return []
-    if not _same(present, entry) and _receipt(state, agent, name, rel).get("entry") != present:
+    if not _same(present, entry) and not _wrote(state, agent, name, rel, present):
         raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, rel))
     if not _restore(root, state, agent, name, rel):
         del config[_key(agent)][name]

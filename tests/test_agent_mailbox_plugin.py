@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -18,9 +19,9 @@ print(json.dumps({"argv": sys.argv[2:]}), file=log, flush=True)
 n = 0
 for line in sys.stdin:
     row = json.loads(line); print(json.dumps(row), file=log, flush=True)
-    if "active" in row and n == 0:
-        n = 1
-        print("no json"); print(json.dumps({"n": 1, "session": row["active"], "text": "MAILBOX. caf\\u00e9", "rule": "RULE"}), flush=True)
+    if ("active" in row and n == 0) or ("ack" in row and n < int(GIVES)):
+        n += 1
+        print("no json"); print(json.dumps({"n": n, "session": "ses_root00001", "text": "MAILBOX. caf\\u00e9", "rule": "RULE"}), flush=True)
 print(json.dumps({"ended": True}), file=log, flush=True)
 '''
 
@@ -38,11 +39,12 @@ const client = { session: {
     prompts.push(x)
     if (setup.throws) throw new Error("gone")
     if (setup.error) return { error: { name: "x" } }
-    if (setup.fails) await hooks.event({ event: { type: "session.error", properties: { sessionID: x.path.id, error: {} } } })
-    else if (!setup.silent) await hooks["chat.message"]({ sessionID: x.path.id, ...x.body }, { parts: x.body.parts })
+    if (setup.fails || setup.trouble) await hooks.event({ event: { type: "session.error", properties: { sessionID: x.path.id, error: {} } } })
+    if (!setup.fails && !setup.silent) await hooks["chat.message"]({ sessionID: x.path.id, ...x.body }, { parts: x.body.parts })
     return { response: { status: 204 } }
   },
 } }
+if (setup.badStream) (await import("node:net")).Socket.prototype.setEncoding = () => { throw new Error("stream") }
 const hooks = await createMailbox({ argv: ["opencode", ...(setup.argv ?? [])], arrivesMs: 300 })({ client })
 await hooks.config({ mcp: setup.mcp })
 const model = { providerID: "p", modelID: "m" }
@@ -54,7 +56,7 @@ for (const [tool, args] of [["agent-mailbox_send", { to: "x", _session: "forged"
   await hooks["tool.execute.before"]({ tool, sessionID: "ses_child0001", callID: "c" }, output)
   calls.push(output.args)
 }
-const answered = () => existsSync(setup.log) && readFileSync(setup.log, "utf8").includes('"ack"')
+const answered = () => existsSync(setup.log) && readFileSync(setup.log, "utf8").includes(setup.last)
 for (let n = 0; n < (setup.quiet ? 5 : 100) && !answered(); n++) await new Promise(r => setTimeout(r, 100))
 await hooks.event({ event: { type: "session.status", properties: { sessionID: "ses_root00001", status: { type: "idle" } } } })
 await hooks.event({ event: { type: "session.updated", properties: { sessionID: "ses_root00001", info: { id: "ses_root00001", title: "New" } } } })
@@ -71,7 +73,9 @@ class ThePlugin(unittest.TestCase):
     def run_plugin(self, **setup):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
-            (base / "carry.py").write_text(CARRY, encoding="utf-8")
+            gives = setup.pop("gives", 1)
+            (base / "carry.py").write_text(CARRY.replace("GIVES", str(gives)), encoding="utf-8")
+            setup["last"] = '"ack": {}'.format(gives)
             (base / "driver.mjs").write_text(DRIVER, encoding="utf-8")
             log = base / "log"
             entry = {"type": "local", "command": [sys.executable, "-B", str(base / "carry.py"), str(log), "serve", "--label", "x"]}
@@ -87,7 +91,8 @@ class ThePlugin(unittest.TestCase):
     def test_it_gives_a_session_its_mail_and_says_so(self):
         out, rows = self.run_plugin()
         self.assertEqual(rows[0], {"argv": ["carry"]})                              # the mailbox entry's own program
-        self.assertEqual(rows[1], {"active": "ses_root00001", "title": "Fix the build", "state": "busy"})
+        self.assertEqual({key: rows[1][key] for key in ("active", "title", "state")},
+                         {"active": "ses_root00001", "title": "Fix the build", "state": "busy"})
         self.assertIn({"ack": 1, "ok": True}, rows)
         prompt, = out["prompts"]
         self.assertEqual(prompt["path"], {"id": "ses_root00001"})
@@ -101,13 +106,30 @@ class ThePlugin(unittest.TestCase):
                                      {"session": "ses_root00001", "title": "New", "state": "idle"},
                                      {"gone": "ses_root00001"}, {"ended": True}])
 
-    def test_a_message_opencode_did_not_take_is_answered_with_no(self):
-        for how in ("throws", "error", "fails"):
-            with self.subTest(how):
-                self.assertIn({"ack": 1, "ok": False}, self.run_plugin(**{how: True})[1])
+    def test_a_message_opencode_refused_is_answered_with_no(self):
+        self.assertIn({"ack": 1, "ok": False}, self.run_plugin(error=True)[1])
 
-    def test_accepted_but_never_seen_in_the_session_is_answered_with_not_known(self):
-        self.assertIn({"ack": 1, "ok": None}, self.run_plugin(silent=True)[1])
+    def test_a_message_that_may_have_arrived_is_answered_with_not_known(self):
+        """No answer, an error in the session, or accepted and never seen: it may still come."""
+        for how in ("throws", "fails", "silent"):
+            with self.subTest(how):
+                self.assertIn({"ack": 1, "ok": None}, self.run_plugin(**{how: True})[1])
+
+    def test_an_error_of_the_turn_that_was_running_does_not_make_a_message_lost(self):
+        self.assertIn({"ack": 1, "ok": True}, self.run_plugin(trouble=True)[1])
+
+    def test_the_agent_is_kept_after_one_error_and_left_to_opencode_after_a_second(self):
+        """One error can belong to the turn before it; a second in a row means that the agent is gone."""
+        out, _ = self.run_plugin(fails=True, gives=3)
+        self.assertEqual([prompt["body"].get("agent") for prompt in out["prompts"]], ["build", "build", None])
+
+    def test_a_program_whose_output_cannot_be_read_does_not_disturb_the_users_message(self):
+        out, _ = self.run_plugin(badStream=True, quiet=True)
+        self.assertEqual(out["prompts"], [])
+
+    def test_a_carrier_that_starts_again_is_told_when_each_session_was_used(self):
+        _, rows = self.run_plugin()
+        self.assertLess(abs(rows[1]["used"] - time.time()), 60)
 
     def test_a_session_that_cannot_be_looked_up_gets_no_mail_and_its_calls_say_so(self):
         for how in ("error", "throws"):
