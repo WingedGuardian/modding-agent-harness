@@ -49,8 +49,11 @@ touch, release, release-stale, status, queue, seal, restore and the queue's own 
 dequeue and bind-play REFUSE any other ledger there). Without a pin: $SHARED_CLAIMS_LEDGER, else the
 `ledger = PATH` line of the machine-local <toolkit>/.claude/shared-claims.conf (a relative PATH is taken from the
 toolkit folder), else the one ledger of this PC and user, shared-claims.json in the pin's folder: every toolkit with
-this core uses it without any setup, so a Skyrim and an X4 session wait for each other. A toolkit whose own older
-ledger (<toolkit>/.claude/shared-claims.json) still holds a claim or a ticket stays with that one until it is over. Lock: $SHARED_CLAIMS_LOCK, else the ledger with its suffix replaced by
+this core uses it without any setup, so a Skyrim and an X4 session wait for each other. What an older version left in
+<toolkit>/.claude/shared-claims.json still counts until it is released: nobody starts beside it, and its owner's
+`touch`, `release` and `restore` find it there. KNOWN LIMITS: a toolkit of an older version sees only its own ledger; the
+Microsoft Store's Python may keep a private copy of %LOCALAPPDATA%, so use one kind of Python for all toolkits.
+Lock: $SHARED_CLAIMS_LOCK, else the ledger with its suffix replaced by
 `.gateway.lock` (one lock for every cooperating writer of the file).
 Exit codes: 0 ok, 3 refused (the JSON on stdout says why), 2 usage, unreadable ledger or unknown state.
 """
@@ -68,8 +71,7 @@ from pathlib import Path
 
 TOOLKIT_ROOT = Path(__file__).resolve().parents[2]       # the toolkit this core is vendored in (tools/modding_harness)
 CONF = TOOLKIT_ROOT / ".claude" / "shared-claims.conf"
-OWN_LEDGER = TOOLKIT_ROOT / ".claude" / "shared-claims.json"     # the default before every PC had one (_own_ledger_in_use)
-OWN_LEDGER_HOURS = 24
+OWN_LEDGER = TOOLKIT_ROOT / ".claude" / "shared-claims.json"     # the default before every PC had one (_older_ledger)
 SLOTS = ("active_shared_config_owner", "active_live_test_owner")
 DETAILS, RELEASES, WRITTEN = "claim_details", "claim_releases", "_written_updated"
 OVERTAKES = "claim_overtakes"   # "<prior owner>|<slot key>": what a queued test did to a holder awaiting the user
@@ -278,7 +280,7 @@ def turn_parent(owner, path=None, alive=process_alive, pid=None, ancestors=ances
     held by PID itself, by a process that has exited, or by a live process that is no ancestor is not a parent's.
     Unknown propagates, as for any liveness question."""
     pid = os.getpid() if pid is None else int(pid)
-    ledger = Ledger(Path(path) if path else _queue_ledger())
+    ledger = Ledger(Path(path) if path else _queue_ledger(owner))
     holders = set()
     for slot in SLOTS:
         details = ledger.details(slot) or {}
@@ -310,7 +312,7 @@ def join_parent_turn(owner, pid, parent, path=None, now=None, alive=process_aliv
     (issue #95). One run at a time: refused while another recorded run is alive, since two children of one parent
     would otherwise both prepare and launch. While the recorded run lives nobody restores the turn's files, the
     parent included, so a parent that died does not leave a running test unprotected. Returns the slots."""
-    ledger_file = Path(path) if path else _queue_ledger()
+    ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
     start = process_start(pid)
     if start is None:
@@ -338,7 +340,7 @@ def join_parent_turn(owner, pid, parent, path=None, now=None, alive=process_aliv
 
 def leave_parent_turn(owner, pid, path=None, now=None) -> list:
     """Take process PID's run record off OWNER's turn (the end of a run that joined it). Another run's record stays."""
-    ledger_file = Path(path) if path else _queue_ledger()
+    ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -389,37 +391,54 @@ def machine_ledger() -> Path:
     return machine_pin_path().with_name("shared-claims.json")
 
 
-def _own_ledger_in_use(alive=None) -> bool:
-    """The toolkit's own ledger, the default of older versions, still says something that counts: a running holder or
-    queued run, files a test has not put back, or a claim touched in the last OWN_LEDGER_HOURS. A dead claim from long
-    ago does not: it would keep this toolkit apart from the others for good. One that cannot be read counts, so that
-    the caller hears of it."""
-    if not OWN_LEDGER.is_file():
-        return False
+def _older_ledger():
+    """This toolkit's own ledger, the default of older versions, while it holds a claim or a live ticket; else None. New
+    claims and tickets never go into it. What is in it still counts (older_claims) until it is released. One that
+    cannot be read raises: it proves nothing."""
+    if not OWN_LEDGER.is_file() or _pinned_ledger() is not None:
+        return None
     try:
         ledger = Ledger(OWN_LEDGER)
-        if _queue(ledger, alive or process_alive):
-            return True
-        recent = now_utc() - datetime.timedelta(hours=OWN_LEDGER_HOURS)
-        for slot in SLOTS:
-            if ledger.value.get(slot) is None:
-                continue
-            details = ledger.details(slot) or {}
-            if details.get("context") or details.get("restore_pending"):
-                return True
-            if details.get("pid") and (alive or process_alive)(details["pid"], details.get("pid_start") or ""):
-                return True
-            touched = details.get("last_activity")
-            if (parse(touched) if touched else datetime.datetime.fromtimestamp(OWN_LEDGER.stat().st_mtime,
-                                                                               datetime.timezone.utc)) > recent:
-                return True
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, Unknown):
-        return True
-    return False
+        return ledger if any(ledger.value.get(slot) is not None for slot in SLOTS) or _queue(ledger) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("this toolkit's older ledger {} cannot be read ({}); it may hold a claim".format(
+            OWN_LEDGER, error)) from error
 
 
-def resolve_ledger(explicit=None):
-    """(path, configured). configured is False only for the built-in default, which may legitimately not exist."""
+def older_claims(owner=None, slots=SLOTS) -> list:
+    """[text] for each of SLOTS that someone other than OWNER holds, and each queued run, in the older ledger: a run of
+    this toolkit that began before it used the ledger of this PC. Nobody starts beside it."""
+    ledger = _older_ledger()
+    if ledger is None:
+        return []
+    rows = ["{} = {!r}".format(slot, ledger.value.get(slot)) for slot in slots
+            if ledger.value.get(slot) not in (None, owner)]
+    rows += ["queued: {!r}".format(ticket["owner"]) for ticket in _queue(ledger) if ticket["owner"] != owner]
+    return ["{} (in this toolkit's older ledger {})".format(row, OWN_LEDGER) for row in rows]
+
+
+def _blocks_beside(ledger_file: Path) -> bool:
+    """LEDGER_FILE is the PC's default one, so the older ledger has to be looked at as well."""
+    return _same_file(ledger_file, machine_ledger())
+
+
+def _default_ledger(owner=None, slot=None) -> Path:
+    """The PC's ledger, or the older one for what OWNER still has only there (its claim on SLOT, when one is named)."""
+    if owner is not None:
+        older = _older_ledger()
+        if older is not None:
+            def has(ledger):
+                held = [slot] if slot else SLOTS
+                return any(ledger.value.get(name) == owner for name in held) or (
+                    slot is None and any(ticket["owner"] == owner for ticket in _queue(ledger)))
+            if has(older) and not has(Ledger(machine_ledger())):
+                return OWN_LEDGER
+    return machine_ledger()
+
+
+def resolve_ledger(explicit=None, owner=None, slot=None):
+    """(path, configured). configured is False only for the built-in default, which may legitimately not exist. OWNER (and
+    SLOT): who asks, for what is still recorded in this toolkit's older ledger (_default_ledger)."""
     if explicit:
         return Path(explicit), True
     if os.environ.get("SHARED_CLAIMS_LEDGER"):
@@ -430,17 +449,20 @@ def resolve_ledger(explicit=None):
     pinned = _pinned_ledger()
     if pinned is not None:                                   # the machine's own choice goes before the default
         return pinned, True
-    return (OWN_LEDGER if _own_ledger_in_use() else machine_ledger()), False
+    return _default_ledger(owner, slot), False
 
 
-def ledger_path(explicit=None) -> Path:
-    return resolve_ledger(explicit)[0]
+def ledger_path(explicit=None, owner=None, slot=None) -> Path:
+    return resolve_ledger(explicit, owner, slot)[0]
 
 
 def machine_pin_path() -> Path:
     """The per-machine file naming THE one launch ledger, outside every checkout (user ruling 2026-12-03: the only
     way to get a game open for a run is the queue). Under %LOCALAPPDATA% on Windows, else ~/.local/share."""
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
+    if sys.platform == "win32":                             # a helper started without the variable means the same folder
+        base = os.environ.get("LOCALAPPDATA") or Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local"
+    else:
+        base = os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share"
     return Path(base) / "modding-agent-harness" / "shared-claims" / "machine-ledger.json"
 
 
@@ -462,14 +484,14 @@ def _same_file(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
 
 
-def write_ledger_path(explicit=None) -> Path:
+def write_ledger_path(explicit=None, owner=None) -> Path:
     """The ledger a LAUNCH-QUEUE change goes to (enqueue, dequeue, take_turn). With a machine pin, any other ledger
     is refused, whichever way it was chosen (--ledger, $SHARED_CLAIMS_LEDGER or a conf file): a private ledger gives a
     caller a turn while the real queue shows the game free (MEASURED 2026-12-03: X4 runs had used a second ledger
     since 2026-11-16). Slot claims and reads may still name any ledger EXPLICITLY (path=/--ledger: the gateway and
     tests claim slots in their own ledgers); without one, they too use the pinned ledger (_queue_ledger). No pin
     file: the usual choice (resolve_ledger)."""
-    ledger, pinned = ledger_path(explicit), _pinned_ledger()
+    ledger, pinned = ledger_path(explicit, owner), _pinned_ledger()
     if pinned is not None and not _same_file(ledger, pinned):
         raise Refused("this machine's launch ledger is {} (pinned in {}); refusing to change {}. Use the shared "
                       "queue, not a private ledger.".format(pinned, machine_pin_path(), ledger))
@@ -487,7 +509,11 @@ class _Lock:
         self.path, self.timeout, self.stream = path, timeout, None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise Refused("the folder of the launch ledger cannot be written ({}). Every toolkit on this PC shares it: {}"
+                          .format(error, self.path.parent)) from error
         if self.path.is_symlink():
             raise Refused("lock file is a link: {}".format(self.path))
         self.stream = self.path.open("a+b")
@@ -693,7 +719,10 @@ def _verdict(ledger: Ledger, slot: str, now=None, alive=process_alive, games=run
 
 def status(path=None, now=None, alive=process_alive, games=running_games) -> list:
     ledger = Ledger(Path(path) if path else _queue_ledger())     # the queue's own ledger (4.5.0 review A-M4)
-    return [verdict(ledger, slot, now, alive, games) for slot in SLOTS]
+    older = _older_ledger() if _blocks_beside(ledger.path) else None
+    return [dict(verdict(older, slot, now, alive, games), ledger=str(OWN_LEDGER))
+            if older is not None and ledger.value.get(slot) is None and older.value.get(slot) is not None
+            else verdict(ledger, slot, now, alive, games) for slot in SLOTS]
 
 
 def _age(minutes: int) -> str:
@@ -827,7 +856,7 @@ def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), 
     if slot not in SLOTS:
         raise Refused("unknown slot {!r}".format(slot))
     owner = _owner_name(owner)
-    ledger_file = Path(path) if path else _queue_ledger()     # one default for claim and release (round-2 review)
+    ledger_file = Path(path) if path else _queue_ledger(owner, slot)     # one default for claim and release (round-2 review)
     now = now or now_utc()
     start = process_start(pid) if pid is not None else None
     if pid is not None and start is None:
@@ -837,6 +866,9 @@ def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), 
         for name in (slot, *also_free):
             if ledger.value.get(name) not in (None, owner):
                 raise Refused("{} is held by {!r}".format(name, ledger.value.get(name)))
+        older = older_claims(owner, (slot, *also_free)) if _blocks_beside(ledger_file) else []
+        if older:
+            raise Refused("still held: " + "; ".join(older))
         previous = ledger.details(slot)
         same = (previous is not None and previous.get("owner") == owner and ledger.value.get(slot) == owner
                 and previous.get("claimed_at"))
@@ -863,7 +895,7 @@ def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), 
 
 def touch(owner, path=None, now=None) -> list:
     """Record activity on every slot OWNER holds. Refuses when it holds none (it has lost its claim)."""
-    ledger_file = Path(path) if path else _queue_ledger()     # the queue's own ledger (re-review N6)
+    ledger_file = Path(path) if path else _queue_ledger(owner)     # the queue's own ledger (re-review N6)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -888,7 +920,7 @@ def bind_play(owner, game_pid, path=None, now=None) -> list:
     quiet period. Refuses a game process that is not running. Only for a play session: a test that must restore
     something after the game closes keeps its ordinary claim."""
     owner = _owner_name(owner)
-    ledger_file = write_ledger_path(path)
+    ledger_file = write_ledger_path(path, owner)
     now = now or now_utc()
     start = process_start(int(game_pid))
     if start is None:
@@ -919,7 +951,7 @@ def bind_play(owner, game_pid, path=None, now=None) -> list:
 
 def check(slot, owner, path=None) -> dict:
     """The holder's read-only check before an operation: refuses, naming who released it, when OWNER lost SLOT."""
-    ledger = Ledger(Path(path) if path else _queue_ledger())
+    ledger = Ledger(Path(path) if path else _queue_ledger(owner, slot))
     if ledger.value.get(slot) != owner:
         raise Refused(_taken_message(ledger, slot, owner))
     return {"slot": slot, "owner": owner, "held": True}
@@ -944,7 +976,7 @@ def _taken_message(ledger, slot, owner) -> str:
 
 def release(slot, owner, path=None, now=None) -> dict:
     """The owner's own release. A free slot is a no-op; a foreign holder refuses."""
-    ledger_file = Path(path) if path else _queue_ledger()     # the queue's own ledger (re-review N6)
+    ledger_file = Path(path) if path else _queue_ledger(owner, slot)     # the queue's own ledger (re-review N6)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -967,7 +999,7 @@ def rebind_turn(owner, pid, path=None, now=None, alive=process_alive) -> list:
     process has exited. Liveness reads the recorded pid, so without this the reconfirmed run's turn reads as
     abandoned and another session could restore its files mid-test (4.5.0 re-review N2). Refused while the recorded
     process still runs; a no-op for a turn already bound to PID. Returns the slots rebound."""
-    ledger_file = Path(path) if path else _queue_ledger()
+    ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
     start = process_start(pid)
     if start is None:
@@ -1000,7 +1032,7 @@ def rebind_turn(owner, pid, path=None, now=None, alive=process_alive) -> list:
 def mark_restore_pending(owner, state_file, path=None, now=None) -> list:
     """Record on every slot OWNER holds that its run's restoration is unfinished until STATE_FILE is gone: no
     release-stale until then. OWNER's own release still works."""
-    ledger_file = Path(path) if path else _queue_ledger()
+    ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -1026,7 +1058,7 @@ def await_user(owner, staged=False, note=None, path=None, now=None) -> list:
     again for its restore; a new `claim`, or OWNER's own queued turn, clears the mark. A holder with an unfinished
     restore is never taken over, mark or not. Returns the slots marked."""
     owner = _owner_name(owner)
-    ledger_file = Path(path) if path else _queue_ledger()
+    ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -1059,6 +1091,9 @@ def release_stale(slot, by, path=None, now=None, alive=process_alive, games=runn
     """Release another session's claim, only when the rule says quiet-releasable. Logged and remembered."""
     by = _owner_name(by)
     ledger_file = Path(path) if path else _queue_ledger()     # the queue's own ledger (re-review N6)
+    if _blocks_beside(ledger_file) and Ledger(ledger_file).value.get(slot) is None:       # as `status` shows it
+        older = _older_ledger()
+        ledger_file = OWN_LEDGER if older is not None and older.value.get(slot) is not None else ledger_file
     now = now or now_utc()
     try:                                  # the slow process list is read before the lock, which others wait on
         seen = games()
@@ -1169,7 +1204,7 @@ def dequeue(owner, path=None, now=None, alive=process_alive, pid=None) -> dict:
     """Remove OWNER's ticket (a no-op when it has none). With PID, only a ticket bound to that process: a waiter
     cleaning up after itself never removes a ticket another process holds (review 2026-12-08). The CLI (a person
     cancelling a queued run) removes it whichever process holds it."""
-    ledger_file = write_ledger_path(path)
+    ledger_file = write_ledger_path(path, owner)
     now = now or now_utc()
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
@@ -1239,6 +1274,8 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
                                                 for s, reason in blocking)
             elif running:
                 why = "game or VR running: " + ", ".join(running)
+            elif _blocks_beside(ledger_file):
+                why = "; ".join(older_claims(owner)) or None
         changed = len(tickets) != len(ledger.value.get(QUEUE) or [])
         undecided = under_own = []
         if tickets[position].get("honors_holds"):
@@ -1456,7 +1493,7 @@ def _obligation(details):
 
 
 def _owned_context(owner, path=None):
-    ledger = Ledger(Path(path) if path else _queue_ledger())
+    ledger = Ledger(Path(path) if path else _queue_ledger(owner))
     folders = {(ledger.details(slot) or {}).get("context") for slot in SLOTS if ledger.value.get(slot) == owner}
     folders.discard(None)
     if len(folders) != 1:
@@ -1466,7 +1503,7 @@ def _owned_context(owner, path=None):
 
 def test_files(owner, path=None):
     """OWNER's backed-up test files: {"folder", "sealed", "restored"}, or None when its turn listed none."""
-    ledger = Ledger(Path(path) if path else _queue_ledger())
+    ledger = Ledger(Path(path) if path else _queue_ledger(owner))
     folders = {(ledger.details(slot) or {}).get("context") for slot in SLOTS if ledger.value.get(slot) == owner}
     folders.discard(None)
     if not folders:
@@ -1478,9 +1515,9 @@ def test_files(owner, path=None):
             "restored": (folder / "restored.json").is_file()}
 
 
-def _queue_ledger() -> Path:
+def _queue_ledger(owner=None, slot=None) -> Path:
     """The ledger the launch queue's turns live in: the machine pin's, else the usual resolution."""
-    return _pinned_ledger() or ledger_path()
+    return _pinned_ledger() or ledger_path(None, owner, slot)
 
 
 def held_game_files(path=None) -> dict:
@@ -1490,10 +1527,11 @@ def held_game_files(path=None) -> dict:
     Reads only; raises Unknown when the ledger or a turn's journal cannot be read."""
     try:
         ledger = Ledger(Path(path) if path else _queue_ledger())
+        older = _older_ledger() if _blocks_beside(ledger.path) else None
     except (OSError, ValueError, Refused) as error:
         raise Unknown("the launch ledger could not be read: {}".format(error))
     held = {}
-    for slot in SLOTS:
+    for ledger, slot in [(one, slot) for one in (older, ledger) if one is not None for slot in SLOTS]:
         details = ledger.details(slot) or {}
         folder = details.get("context")
         if not folder or (Path(folder) / "restored.json").is_file():
@@ -1519,7 +1557,7 @@ def seal(owner, path=None) -> list:
 def _holder_running(owner, path, alive, caller):
     """The pid of a live process (not CALLER) holding OWNER's turn or running under it, else None. Unknown
     propagates: never 'dead'."""
-    ledger = Ledger(Path(path) if path else _queue_ledger())
+    ledger = Ledger(Path(path) if path else _queue_ledger(owner))
     for slot in SLOTS:
         details = ledger.details(slot) or {}
         pid = details.get("pid")

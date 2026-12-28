@@ -2,6 +2,7 @@
 The queue itself is tested in the toolkits, against their vendored copy of this file."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ class OneLedgerPerPC(unittest.TestCase):
 
     def run_in(self, toolkit, *args, **env):
         base = {k: v for k, v in os.environ.items() if not k.startswith("SHARED_CLAIMS_")}
-        base.update(LOCALAPPDATA=str(self.data), **env)
+        base.update(dict({"LOCALAPPDATA": str(self.data)}, **env))
         return subprocess.run([sys.executable, "-B"] + list(args), cwd=self.base / toolkit, env=base, capture_output=True,
                               text=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -92,15 +93,71 @@ class OneLedgerPerPC(unittest.TestCase):
         self.assertEqual(self.claim("skyrim", "new")[0], 0)
         self.assertEqual(self.held("x4"), {"new"})
 
-    def test_a_dead_claim_from_long_ago_does_not_keep_a_toolkit_apart(self):
-        dead = {"owner": "old", "pid": None, "last_activity": "2026-01-01T00:00:00+00:00"}
-        value = {"updated": None, "active_live_test_owner": "old", "claim_details": {"slot:active_live_test_owner": dead}}
-        self.own("skyrim", value)
+    def test_a_run_from_before_the_update_ends_in_its_own_ledger(self):
+        """Its turn and the files it listed are in the old ledger; the calls that end it do not name one."""
+        listed, own = self.base / "test.ini", self.own("skyrim", {"updated": None})
+        listed.write_text("original", encoding="utf-8")
+        done = self.run_in("skyrim", "-c", TURN.replace("files=[]", "files=[{!r}]".format(str(listed))), "old",
+                           SHARED_CLAIMS_LEDGER=str(own))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        listed.write_text("changed by the test", encoding="utf-8")
+        self.assertEqual(self.claims("skyrim", "seal", "--owner", "old")[0], 0)
+        self.assertEqual(self.claims("skyrim", "restore", "--owner", "old")[0], 0)
+        self.assertEqual(listed.read_text(encoding="utf-8"), "original")
+        for slot in ("active_shared_config_owner", "active_live_test_owner"):
+            self.assertEqual(self.claims("skyrim", "release", slot, "--owner", "old")[0], 0)
         self.assertEqual(self.held("skyrim"), set())
-        for field in ("context", "restore_pending"):                # but files it has not put back do
-            with self.subTest(field):
-                self.own("skyrim", dict(value, claim_details={"slot:active_live_test_owner": dict(dead, **{field: "x.json"})}))
-                self.assertEqual(self.held("skyrim"), {"old"})
+        self.assertFalse(self.shared.exists() and "old" in self.shared.read_text(encoding="utf-8"))
+
+    def test_a_new_run_waits_for_the_older_ledger_and_every_toolkit_behind_it(self):
+        """Its ticket goes into the shared ledger at once: in the old one, another toolkit would not see it."""
+        own = self.own("skyrim", {"updated": None, "active_live_test_owner": "old"})      # by name only, of any age
+        waits = TURN.replace("s.take_turn(sys.argv[1], games=lambda: [])", "print(s.take_turn(sys.argv[1], games=lambda: []))")
+        done = self.run_in("skyrim", "-c", waits, "new")
+        self.assertIn("'turn': False", done.stdout, done.stderr)
+        self.assertIn("older ledger", done.stdout)
+        self.assertTrue(self.shared.is_file())
+        self.assertNotIn("new", own.read_text(encoding="utf-8"))
+        self.assertEqual(self.claim("skyrim", "new")[0], 3)
+        self.assertEqual(self.claims("skyrim", "claim", "active_shared_config_owner", "--owner", "new", "--reason", "r",
+                                     "--session-claim")[0], 0)                    # that slot is free in both
+        row = next(row for row in self.claims("skyrim", "status")[1] if row["owner"] == "old")
+        self.assertEqual((row["verdict"], Path(row["ledger"])), ("legacy-ask-owner", own))
+        self.assertEqual(self.claims("skyrim", "release", "active_live_test_owner", "--owner", "old")[0], 0)
+        self.assertEqual(self.claims("skyrim", "release", "active_shared_config_owner", "--owner", "new")[0], 0)
+        self.assertIn("'turn': True", self.run_in("skyrim", "-c", waits, "new").stdout)
+
+    def test_a_queued_run_in_the_older_ledger_goes_first(self):
+        own = self.own("skyrim", {"updated": None})
+        ticket = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+                 "s.enqueue('old', 'test', os.getpid(), 'private', files=[], path=sys.argv[1])\n" \
+                 "s.enqueue('new', 'test', os.getpid(), 'private', files=[])\nprint(s.take_turn('new', games=lambda: []))"
+        self.assertIn("queued: 'old'", self.run_in("skyrim", "-c", ticket, str(own)).stdout)
+
+    def test_a_stale_claim_in_the_older_ledger_can_be_released(self):
+        own = self.own("skyrim", {"updated": None})
+        self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "old", "--reason", "r", "--session-claim")
+        text = own.read_text(encoding="utf-8")
+        text = re.sub(r'"(claimed_at|last_activity)": "[^"]*"', r'"\1": "2026-01-01T00:00:00+00:00"', text)
+        own.write_text(text, encoding="utf-8")
+        release = "import sys; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+                  "print(s.release_stale(s.SLOTS[1], 'new', games=lambda: [])['prior_owner'])"
+        done = self.run_in("skyrim", "-c", release)
+        self.assertEqual(done.stdout.strip(), "old", done.stderr)
+        self.assertEqual(self.claim("skyrim", "new")[0], 0)
+
+    @unittest.skipUnless(sys.platform == "win32", "a Windows folder")
+    def test_a_program_started_without_localappdata_uses_the_same_ledger(self):
+        self.data = self.base / "AppData" / "Local"
+        self.assertEqual(self.claim("skyrim", "souls")[0], 0)
+        self.assertEqual({row["owner"] for row in self.claims("x4", "status", LOCALAPPDATA="", USERPROFILE=str(self.base))[1]
+                          if row["owner"]}, {"souls"})
+
+    def test_a_folder_that_cannot_be_made_is_named(self):
+        self.data.write_text("a file", encoding="utf-8")
+        code, answer = self.claim("skyrim", "souls")
+        self.assertEqual(code, 3, answer)
+        self.assertIn("Every toolkit on this PC shares it", answer["refused"])
 
     def test_an_own_ledger_that_cannot_be_read_is_heard_of(self):
         self.own("skyrim", {}).write_text("{ not json", encoding="utf-8")
