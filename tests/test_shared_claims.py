@@ -134,6 +134,26 @@ class OneLedgerPerPC(unittest.TestCase):
                  "s.enqueue('new', 'test', os.getpid(), 'private', files=[])\nprint(s.take_turn('new', games=lambda: []))"
         self.assertIn("queued: 'old'", self.run_in("skyrim", "-c", ticket, str(own)).stdout)
 
+    def test_the_same_owner_does_not_start_beside_what_it_still_has_in_the_older_ledger(self):
+        """A session uses one name for all its runs. A second one would start beside the first, or back up the edits of an
+        unrestored test as originals."""
+        self.own("skyrim", {"updated": None, "active_live_test_owner": "souls"})
+        done = self.run_in("skyrim", "-c", TURN, "souls")
+        self.assertIn("still has something in this toolkit's older ledger", done.stderr)
+        self.assertIn("release", done.stderr)
+        self.assertEqual(self.claims("skyrim", "claim", "active_shared_config_owner", "--owner", "souls", "--reason", "r",
+                                     "--session-claim")[0], 0)                  # a slot free in both, not a start
+        self.assertEqual(self.claims("skyrim", "release", "active_live_test_owner", "--owner", "souls")[0], 0)
+        self.assertEqual(self.run_in("skyrim", "-c", TURN, "souls").returncode, 0)
+
+    def test_the_queue_shows_what_waits_in_the_older_ledger(self):
+        own = self.own("skyrim", {"updated": None})
+        both = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+               "s.enqueue('old', 'test', os.getpid(), 'private', files=[], path=sys.argv[1])\n" \
+               "s.enqueue('new', 'test', os.getpid(), 'private', files=[])\n" \
+               "print([(t['owner'], t['position'], 'ledger' in t) for t in s.queue_status()])"
+        self.assertEqual(self.run_in("skyrim", "-c", both, str(own)).stdout.strip(), "[('old', 1, True), ('new', 2, False)]")
+
     def test_a_stale_claim_in_the_older_ledger_can_be_released(self):
         own = self.own("skyrim", {"updated": None})
         self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "old", "--reason", "r", "--session-claim")

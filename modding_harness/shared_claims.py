@@ -51,7 +51,8 @@ dequeue and bind-play REFUSE any other ledger there). Without a pin: $SHARED_CLA
 toolkit folder), else the one ledger of this PC and user, shared-claims.json in the pin's folder: every toolkit with
 this core uses it without any setup, so a Skyrim and an X4 session wait for each other. What an older version left in
 <toolkit>/.claude/shared-claims.json still counts until it is released: nobody starts beside it, and its owner's
-`touch`, `release` and `restore` find it there. KNOWN LIMITS: a toolkit of an older version sees only its own ledger; the
+`touch`, `release` and `restore` find it there. KNOWN LIMITS: a toolkit of an older version sees only its own ledger, and
+the others do not see a run that is still in it; the
 Microsoft Store's Python may keep a private copy of %LOCALAPPDATA%, so use one kind of Python for all toolkits.
 Lock: $SHARED_CLAIMS_LOCK, else the ledger with its suffix replaced by
 `.gateway.lock` (one lock for every cooperating writer of the file).
@@ -405,16 +406,21 @@ def _older_ledger():
             OWN_LEDGER, error)) from error
 
 
-def older_claims(owner=None, slots=SLOTS) -> list:
-    """[text] for each of SLOTS that someone other than OWNER holds, and each queued run, in the older ledger: a run of
-    this toolkit that began before it used the ledger of this PC. Nobody starts beside it."""
+WAY_OUT = ("finish it there: `restore --owner NAME` if it listed files, then `release SLOT --owner NAME` for each slot, or "
+           "`dequeue --owner NAME`")
+
+
+def older_claims(slots=SLOTS, except_for=None) -> list:
+    """[text] for each of SLOTS that is held, and each queued run, in the older ledger: a run of this toolkit that began
+    before it used the ledger of this PC. Nobody starts beside it, its own owner neither: a session uses one name for all
+    its runs, and other toolkits do not see that ledger. EXCEPT_FOR: an owner that only ends its run."""
     ledger = _older_ledger()
     if ledger is None:
         return []
     rows = ["{} = {!r}".format(slot, ledger.value.get(slot)) for slot in slots
-            if ledger.value.get(slot) not in (None, owner)]
-    rows += ["queued: {!r}".format(ticket["owner"]) for ticket in _queue(ledger) if ticket["owner"] != owner]
-    return ["{} (in this toolkit's older ledger {})".format(row, OWN_LEDGER) for row in rows]
+            if ledger.value.get(slot) not in (None, except_for)]
+    rows += ["queued: {!r}".format(ticket["owner"]) for ticket in _queue(ledger) if ticket["owner"] != except_for]
+    return ["{} (in this toolkit's older ledger {}; {})".format(row, OWN_LEDGER, WAY_OUT) for row in rows]
 
 
 def _blocks_beside(ledger_file: Path) -> bool:
@@ -866,7 +872,7 @@ def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), 
         for name in (slot, *also_free):
             if ledger.value.get(name) not in (None, owner):
                 raise Refused("{} is held by {!r}".format(name, ledger.value.get(name)))
-        older = older_claims(owner, (slot, *also_free)) if _blocks_beside(ledger_file) else []
+        older = older_claims((slot, *also_free)) if _blocks_beside(ledger_file) else []
         if older:
             raise Refused("still held: " + "; ".join(older))
         previous = ledger.details(slot)
@@ -1173,6 +1179,8 @@ def enqueue(owner, reason, pid, desktop, approved_at=None, session=None, path=No
     start = process_start(pid)
     if start is None:
         raise Refused("the waiting process {} is not running".format(pid))
+    if _blocks_beside(ledger_file) and _default_ledger(owner) == OWN_LEDGER:
+        raise Refused("{!r} still has something in this toolkit's older ledger {}; {}".format(owner, OWN_LEDGER, WAY_OUT))
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
         tickets = _queue(ledger, alive)
@@ -1219,7 +1227,9 @@ def dequeue(owner, path=None, now=None, alive=process_alive, pid=None) -> dict:
 
 def queue_status(path=None, alive=process_alive) -> list:
     ledger = Ledger(Path(path) if path else _queue_ledger())
-    return [dict(t, position=i + 1) for i, t in enumerate(_queue(ledger, alive))]
+    older = _older_ledger() if _blocks_beside(ledger.path) else None
+    tickets = [dict(t, ledger=str(OWN_LEDGER)) for t in _queue(older, alive)] if older is not None else []
+    return [dict(t, position=i + 1) for i, t in enumerate(tickets + _queue(ledger, alive))]
 
 
 def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> dict:
@@ -1275,7 +1285,7 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
             elif running:
                 why = "game or VR running: " + ", ".join(running)
             elif _blocks_beside(ledger_file):
-                why = "; ".join(older_claims(owner)) or None
+                why = "; ".join(older_claims()) or None
         changed = len(tickets) != len(ledger.value.get(QUEUE) or [])
         undecided = under_own = []
         if tickets[position].get("honors_holds"):
