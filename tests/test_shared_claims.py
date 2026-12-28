@@ -84,6 +84,24 @@ class OneLedgerPerPC(unittest.TestCase):
         self.assertTrue((self.base / "named.json").is_file())
         self.assertFalse(self.shared.exists())
 
+    def test_a_launch_with_a_ledger_of_its_own_is_told_that_others_may_not_see_it(self):
+        note = "import sys; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\nprint(s.private_ledger_note())"
+        self.assertEqual(self.run_in("skyrim", "-c", note).stdout.strip(), "None")
+        self.assertEqual(self.run_in("skyrim", "-c", note, SHARED_CLAIMS_LEDGER=str(self.shared)).stdout.strip(), "None")
+        named = self.base / "named.json"
+        said = self.run_in("skyrim", "-c", note, SHARED_CLAIMS_LEDGER=str(named)).stdout
+        for part in ("$SHARED_CLAIMS_LEDGER", str(named), str(self.shared)):
+            self.assertIn(part, said)
+        conf = self.base / "skyrim" / ".claude" / "shared-claims.conf"
+        conf.parent.mkdir()
+        conf.write_text("ledger = mine.json\n", encoding="utf-8")
+        said = self.run_in("skyrim", "-c", note).stdout
+        self.assertIn(str(conf), said)
+        self.assertIn(str(self.base / "skyrim" / "mine.json"), said)
+        self.shared.parent.mkdir(parents=True)
+        (self.shared.parent / "machine-ledger.json").write_text(json.dumps({"ledger": str(named)}), encoding="utf-8")
+        self.assertEqual(self.run_in("skyrim", "-c", note).stdout.strip(), "None")      # a launch uses the pinned one
+
     def test_a_claim_in_the_toolkits_own_older_ledger_counts_until_it_is_released(self):
         own = self.own("skyrim", {"updated": None})
         self.assertEqual(self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "old",

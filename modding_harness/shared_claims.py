@@ -486,6 +486,19 @@ def _pinned_ledger():
     return Path(named)
 
 
+def private_ledger_note():
+    """What to tell whoever starts a launch while $SHARED_CLAIMS_LEDGER or the conf file names its ledger, else None. That
+    choice holds only for toolkits set up the same way: one without it uses the ledger of this PC and starts beside the
+    launch. With a pin there is nothing to say: a launch then uses the pinned ledger or is refused."""
+    if _pinned_ledger() is not None:
+        return None
+    ledger, configured = resolve_ledger()
+    if not configured or _same_file(ledger, machine_ledger()):
+        return None
+    return "this launch uses the queue file {}, named by {}. A toolkit without that setting uses {} and does not see it".format(
+        ledger, "$SHARED_CLAIMS_LEDGER" if os.environ.get("SHARED_CLAIMS_LEDGER") else CONF, machine_ledger())
+
+
 def _same_file(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
 
