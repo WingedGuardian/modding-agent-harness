@@ -12,6 +12,23 @@
 
 Skyrim requires the qualified recycler and release-preparation batch. Launcher and candidate-filter compatibility can land in the same pin if independently qualified in time.
 
+## Open issues by consuming release
+
+Core has no releases of its own; a change ships with the toolkit release that pins it. Every open issue is listed once.
+
+| With | Work | Acceptance |
+| --- | --- | --- |
+| Skyrim 4.7 | Messages between agent sessions: [#51](https://github.com/WingedGuardian/modding-agent-harness/issues/51), and addressing by name or title from [#46](https://github.com/WingedGuardian/modding-agent-harness/issues/46) | Claude Code, Codex and Antigravity are built on `feat/agent-mailbox`; OpenCode follows. #51 closes when it lands. #46 stays open for role names and native messaging. |
+| Skyrim 4.7 | Every session starts its task list: [#61](https://github.com/WingedGuardian/modding-agent-harness/issues/61) | A new session is asked for its mission at the first prompt; an open row is never silently forgotten. |
+| Skyrim 4.7 | Streamed declared-file backups: [#53](https://github.com/WingedGuardian/modding-agent-harness/issues/53), pull request 56 | A file above 64 MiB is backed up and restored; a journal written before the change still restores. |
+| Skyrim 4.8 | Housekeep: [#35](https://github.com/WingedGuardian/modding-agent-harness/issues/35), [#50](https://github.com/WingedGuardian/modding-agent-harness/issues/50), [#54](https://github.com/WingedGuardian/modding-agent-harness/issues/54) | Consent, size limit, old builds, archive place and pace are one copy for both toolkits, moved after the first real cleanup on a live install went well. Evidence links are found without refusing a large status log. |
+| Skyrim 4.8 | Unattended helpers and save reports: [#47](https://github.com/WingedGuardian/modding-agent-harness/issues/47), [#55](https://github.com/WingedGuardian/modding-agent-harness/issues/55) | One helper starts processes with no window, no inherited input and a time limit. A save report says what was seen since the last scan, not more. |
+| Skyrim 4.8 | Updates: [#38](https://github.com/WingedGuardian/modding-agent-harness/issues/38) | A missing `gh` never lowers the promised check without saying so and asking. |
+| Skyrim 4.9 | Meshes: [#42](https://github.com/WingedGuardian/modding-agent-harness/issues/42), [#57](https://github.com/WingedGuardian/modding-agent-harness/issues/57), [#58](https://github.com/WingedGuardian/modding-agent-harness/issues/58) | One headless Blender step runner for both toolkits before any prompt-driven editing. Generated and third-party assets carry their origin into the release check. |
+| Skyrim 5.0 | Guards and agent hosts: [#37](https://github.com/WingedGuardian/modding-agent-harness/issues/37), [#39](https://github.com/WingedGuardian/modding-agent-harness/issues/39), [#59](https://github.com/WingedGuardian/modding-agent-harness/issues/59), [#60](https://github.com/WingedGuardian/modding-agent-harness/issues/60) | One list of commands both toolkits must refuse and must allow. Trust reader and conformance harness live here. The OpenCode guard is qualified on its version 2. |
+| Skyrim 5.0 | Launches, builds and own installs: [#41](https://github.com/WingedGuardian/modding-agent-harness/issues/41), [#48](https://github.com/WingedGuardian/modding-agent-harness/issues/48), [#52](https://github.com/WingedGuardian/modding-agent-harness/issues/52) | Decide on hosting the launch queue here first; build admission and keeping the author's install current build on it. |
+| Unscheduled | [#36](https://github.com/WingedGuardian/modding-agent-harness/issues/36), [#40](https://github.com/WingedGuardian/modding-agent-harness/issues/40), [#49](https://github.com/WingedGuardian/modding-agent-harness/issues/49) | A shared scanner, the find-session text and a wiring map. Each needs a second consumer or an evaluation first. |
+
 ## Next recovery and compatibility milestone
 
 - [#32 Shared run recovery](https://github.com/WingedGuardian/modding-agent-harness/issues/32). Share manifests, verified copies and interrupted-run recovery with the Skyrim and X4 callers. Leave save-pair rules, consistent SQLite copying and running-process ownership to the toolkit adapters. Qualify the replacement before either toolkit migrates.
