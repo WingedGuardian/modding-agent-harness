@@ -149,7 +149,7 @@ def session_start(raw: bytes, workspace) -> str:
 
 def prompt(raw: bytes, workspace) -> str:
     """UserPromptSubmit JSON -> record the origin on a session's first prompt, then return the per-prompt ledger
-    inventory ("" when nothing is open and no mission is set, so a session without a ledger costs no context)."""
+    inventory, which asks for the mission until the session has set one."""
     capture_origin(raw, workspace)
     session_id = _event(raw).get("session_id")
     ledger_text = _ledger(workspace, session_id, False) if session_id else ""

@@ -195,7 +195,7 @@ class CharterTests(unittest.TestCase):
                 done = run_cli(args, event("s1"), folder)
                 self.assertEqual(done.returncode, 0, (args, done.stderr))
             done = run_cli(["prompt", "--workspace", folder], prompt("s9", "hello"), folder)
-            self.assertEqual((done.returncode, done.stdout), (0, b""))
+            self.assertEqual((done.returncode, done.stdout[:8]), (0, b"REQUIRED"))
             self.assertTrue(charter.path_for(folder, "s9").exists())
 
     def test_a_closed_stdout_still_exits_zero(self):
@@ -257,13 +257,15 @@ class MailboxNoticeTests(unittest.TestCase):
 
     def test_no_mail_adds_nothing(self):
         with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(charter.prompt(prompt("s1", "hello"), folder), "")
+            self.assertNotIn("MAILBOX", charter.prompt(prompt("s1", "hello"), folder))
 
     def test_a_failing_mailbox_never_fails_the_prompt(self):
         self.other.send("claude-skyrim", "build done")
         with mock.patch.object(self.mailbox.Mailbox, "notice", side_effect=RuntimeError("boom")):
             with tempfile.TemporaryDirectory() as folder:
-                self.assertEqual(charter.prompt(prompt("s1", "hello"), folder), "")
+                text = charter.prompt(prompt("s1", "hello"), folder)
+        self.assertNotIn("MAILBOX", text)
+        self.assertIn("REQUIRED", text)                 # and the ledger's line still comes
 
 
 if __name__ == "__main__":
