@@ -406,8 +406,13 @@ def _older_ledger():
             OWN_LEDGER, error)) from error
 
 
-WAY_OUT = ("finish it there: `restore --owner NAME` if it listed files, then `release SLOT --owner NAME` for each slot, or "
-           "`dequeue --owner NAME`")
+def _older_way_out(owner, slots=()) -> str:
+    """How OWNER ends what it has in the older ledger. The commands name that file: without it they would look in the PC's
+    ledger first, where another toolkit may use the same owner name."""
+    tool = 'python tools/shared_claims.py --ledger "{}" '.format(OWN_LEDGER)
+    ends = ["release {}".format(slot) for slot in slots] or ["dequeue"]
+    return ("`{}restore --owner \"{}\"` if it listed files, then ".format(tool, owner) if slots else "") + ", ".join(
+        '`{}{} --owner "{}"`'.format(tool, end, owner) for end in ends)
 
 
 def older_claims(slots=SLOTS, except_for=None) -> list:
@@ -417,10 +422,14 @@ def older_claims(slots=SLOTS, except_for=None) -> list:
     ledger = _older_ledger()
     if ledger is None:
         return []
-    rows = ["{} = {!r}".format(slot, ledger.value.get(slot)) for slot in slots
+    rows = [("{} = {!r}".format(slot, ledger.value.get(slot)), ledger.value.get(slot), [slot]) for slot in slots
             if ledger.value.get(slot) not in (None, except_for)]
-    rows += ["queued: {!r}".format(ticket["owner"]) for ticket in _queue(ledger) if ticket["owner"] != except_for]
-    return ["{} (in this toolkit's older ledger {}; {})".format(row, OWN_LEDGER, WAY_OUT) for row in rows]
+    rows += [("queued: {!r}".format(ticket["owner"]), ticket["owner"], []) for ticket in _queue(ledger)
+             if ticket["owner"] != except_for]
+    # A waiting session reads this too. The run may still be preparing its launch: released by the waiter, both would start.
+    return ["{} (in this toolkit's older ledger. That session itself ends it, nobody else does that for it: {}{})".format(
+        row, _older_way_out(owner, held), ". If it is gone: `release-stale {} --by NAME`, once `status` says "
+        "quiet-releasable".format(held[0]) if held else "") for row, owner, held in rows]
 
 
 def _blocks_beside(ledger_file: Path) -> bool:
@@ -431,13 +440,14 @@ def _blocks_beside(ledger_file: Path) -> bool:
 def _default_ledger(owner=None, slot=None) -> Path:
     """The PC's ledger, or the older one for what OWNER still has only there (its claim on SLOT, when one is named)."""
     if owner is not None:
-        older = _older_ledger()
-        if older is not None:
-            def has(ledger):
-                held = [slot] if slot else SLOTS
-                return any(ledger.value.get(name) == owner for name in held) or (
-                    slot is None and any(ticket["owner"] == owner for ticket in _queue(ledger)))
-            if has(older) and not has(Ledger(machine_ledger())):
+        def has(ledger):
+            held = [slot] if slot else SLOTS
+            return any(ledger.value.get(name) == owner for name in held) or (
+                slot is None and any(ticket["owner"] == owner for ticket in _queue(ledger)))
+        # The PC's first: a run in it must be able to end while the older file cannot be read.
+        if OWN_LEDGER.is_file() and not has(Ledger(machine_ledger())):
+            older = _older_ledger()
+            if older is not None and has(older):
                 return OWN_LEDGER
     return machine_ledger()
 
@@ -795,15 +805,18 @@ def _hold_markers(ledger_file: Path, now=None) -> list:
     return rows
 
 
-def _hold_verdicts(markers: list, ledger: Ledger, asker=None) -> list:
+def _hold_verdicts(markers: list, ledger: Ledger, asker=None, older=None) -> list:
     """A verdict for each set hold, for `status` (ASKER None) or for ASKER's queued launch.
     - "under-claim": another session holds a slot and is not merely waiting for the user. While that lasts the hold
       cannot be told apart from that session's own, and the slot is the thing to wait for.
     - "own": ASKER holds a slot and the hold file was written after ASKER claimed it.
     - "orphaned": none of the above. Nobody is launching or writing under it and no queue wait ends it.
     Whose hold it is is never guessed from another session's claim times: only ASKER's own claim is compared, and a
-    claim whose details are another owner's or have no time covers nothing."""
+    claim whose details are another owner's or have no time covers nothing. OLDER: this toolkit's older ledger, whose
+    holders work too."""
     working, waiting, own_claims = set(), set(), []
+    if older is not None:
+        working |= {str(older.value.get(slot)) for slot in SLOTS if older.value.get(slot) not in (None, asker)}
     for slot in SLOTS:
         owner = ledger.value.get(slot)
         if not owner:
@@ -867,7 +880,8 @@ def launch_holds(path=None, now=None) -> list:
     and how it is cleared}. Verdicts: see _hold_verdicts ("under-claim", "orphaned", "unreadable").
     Nothing here clears a hold: only the tool that set it knows how."""
     ledger_file = Path(path) if path else _queue_ledger()
-    return _hold_verdicts(_hold_markers(ledger_file, now), Ledger(ledger_file))
+    return _hold_verdicts(_hold_markers(ledger_file, now), Ledger(ledger_file),
+                          older=_older_ledger() if _blocks_beside(ledger_file) else None)
 
 
 def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), now=None) -> dict:
@@ -888,6 +902,11 @@ def claim(slot, owner, reason, pid=None, session=None, path=None, also_free=(), 
         older = older_claims((slot, *also_free)) if _blocks_beside(ledger_file) else []
         if older:
             raise Refused("still held: " + "; ".join(older))
+        if path is None and ledger_file == OWN_LEDGER:          # renewed there: the PC's ledger has to allow it as well
+            shared = Ledger(machine_ledger())
+            for name in (slot, *also_free):
+                if shared.value.get(name) not in (None, owner):
+                    raise Refused("{} is held by {!r} in {}".format(name, shared.value.get(name), shared.path))
         previous = ledger.details(slot)
         same = (previous is not None and previous.get("owner") == owner and ledger.value.get(slot) == owner
                 and previous.get("claimed_at"))
@@ -916,6 +935,14 @@ def touch(owner, path=None, now=None) -> list:
     """Record activity on every slot OWNER holds. Refuses when it holds none (it has lost its claim)."""
     ledger_file = Path(path) if path else _queue_ledger(owner)     # the queue's own ledger (re-review N6)
     now = now or now_utc()
+    if path is None and _blocks_beside(ledger_file):               # a claim from before the update ages there
+        try:
+            older = _older_ledger()
+            if older is not None and any(older.value.get(slot) == owner and older.details(slot) for slot in SLOTS):
+                return touch(owner, OWN_LEDGER, now) + [slot for slot in touch(owner, ledger_file, now)
+                                                        if older.value.get(slot) != owner]
+        except ValueError:      # silent-ok: an older file that cannot be read blocks every start by itself
+            pass
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
         held = [slot for slot in SLOTS if ledger.value.get(slot) == owner and (ledger.details(slot) or {}).get(
@@ -1079,6 +1106,10 @@ def await_user(owner, staged=False, note=None, path=None, now=None) -> list:
     owner = _owner_name(owner)
     ledger_file = Path(path) if path else _queue_ledger(owner)
     now = now or now_utc()
+    if path is None and ledger_file == OWN_LEDGER:
+        raise Refused("{!r} holds its slot in this toolkit's older ledger, and no test starts beside that one, mark or not. "
+                      "End it instead: {}".format(owner, _older_way_out(owner, [
+                          slot for slot in SLOTS if Ledger(OWN_LEDGER).value.get(slot) == owner])))
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
         held = [slot for slot in SLOTS if ledger.value.get(slot) == owner and ledger.details(slot) is not None
@@ -1193,7 +1224,8 @@ def enqueue(owner, reason, pid, desktop, approved_at=None, session=None, path=No
     if start is None:
         raise Refused("the waiting process {} is not running".format(pid))
     if _blocks_beside(ledger_file) and _default_ledger(owner) == OWN_LEDGER:
-        raise Refused("{!r} still has something in this toolkit's older ledger {}; {}".format(owner, OWN_LEDGER, WAY_OUT))
+        raise Refused("{!r} still has something in this toolkit's older ledger. End it first: {}".format(
+            owner, _older_way_out(owner, [slot for slot in SLOTS if Ledger(OWN_LEDGER).value.get(slot) == owner])))
     with _Lock(lock_path(ledger_file)):
         ledger = Ledger(ledger_file)
         tickets = _queue(ledger, alive)
@@ -1205,6 +1237,13 @@ def enqueue(owner, reason, pid, desktop, approved_at=None, session=None, path=No
                 _save_queue(ledger, tickets)
                 ledger.save(now)
                 return dict(ticket, position=position + 1, of=len(tickets))
+        for slot in SLOTS:
+            details = ledger.details(slot) if ledger.value.get(slot) == owner else None
+            holder = details.get("pid") if _queued_turn(details) else None
+            if holder is not None and int(holder) != int(pid) and alive(int(holder), str(details.get("pid_start") or "")):
+                # Its slots are this owner's already, so a second ticket would get a turn at once.
+                raise Refused("{!r} already has a turn that still runs in process {}; give this run its own owner name, or, "
+                              "when that process started this run, add --parent-turn".format(owner, holder))
         ticket = {"ticket": "%s-%d" % (now.strftime("%Y%m%dT%H%M%S"), pid), "owner": owner, "session": session,
                   "reason": reason, "pid": pid, "pid_start": start, "desktop": desktop,
                   "approved_at": approved_at, "enqueued_at": stamp(now), "kind": kind}
@@ -1299,6 +1338,7 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
                 why = "game or VR running: " + ", ".join(running)
             elif _blocks_beside(ledger_file):
                 why = "; ".join(older_claims()) or None
+                why = why and "slot held: " + why             # the words by which a launcher sees a claim to look at
         changed = len(tickets) != len(ledger.value.get(QUEUE) or [])
         undecided = under_own = []
         if tickets[position].get("honors_holds"):
@@ -1310,7 +1350,8 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
                         "waiting_for": "the launch holds, which could not be checked this time"}
             # A declared hold that no slot claim covers has no owner to wait for, wherever this ticket stands: say so
             # and stop, never queue behind it in silence (2026-12-26: a run waited a night on one).
-            verdicts = _hold_verdicts(markers, ledger, asker=owner)
+            verdicts = _hold_verdicts(markers, ledger, asker=owner,
+                                      older=_older_ledger() if _blocks_beside(ledger_file) else None)
             undecided = [hold for hold in verdicts if hold["verdict"] in ("orphaned", "unreadable")]
             under_own = [hold for hold in verdicts if hold["verdict"] == "own"]
             # A hold under another session's claim is that claim's to end, but the waiter is told it is there: if

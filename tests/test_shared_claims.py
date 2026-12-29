@@ -150,7 +150,7 @@ class OneLedgerPerPC(unittest.TestCase):
         ticket = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
                  "s.enqueue('old', 'test', os.getpid(), 'private', files=[], path=sys.argv[1])\n" \
                  "s.enqueue('new', 'test', os.getpid(), 'private', files=[])\nprint(s.take_turn('new', games=lambda: []))"
-        self.assertIn("queued: 'old'", self.run_in("skyrim", "-c", ticket, str(own)).stdout)
+        self.assertRegex(self.run_in("skyrim", "-c", ticket, str(own)).stdout, r"queued: \\*'old")
 
     def test_the_same_owner_does_not_start_beside_what_it_still_has_in_the_older_ledger(self):
         """A session uses one name for all its runs. A second one would start beside the first, or back up the edits of an
@@ -163,6 +163,84 @@ class OneLedgerPerPC(unittest.TestCase):
                                      "--session-claim")[0], 0)                  # a slot free in both, not a start
         self.assertEqual(self.claims("skyrim", "release", "active_live_test_owner", "--owner", "souls")[0], 0)
         self.assertEqual(self.run_in("skyrim", "-c", TURN, "souls").returncode, 0)
+
+    def test_a_waiting_session_is_not_told_to_release_the_older_run(self):
+        """The holder may still prepare its launch with no game running: released, the waiter would start beside it."""
+        own = self.own("skyrim", {"updated": None, "active_live_test_owner": "old"})
+        code, answer = self.claim("skyrim", "new")
+        self.assertEqual(code, 3)
+        self.assertIn("nobody else does that for it", answer["refused"])
+        self.assertIn('--ledger "{}" release active_live_test_owner --owner "old"'.format(own), answer["refused"])
+        waits = TURN.replace("s.take_turn(sys.argv[1], games=lambda: [])", "print(s.take_turn(sys.argv[1], games=lambda: []))")
+        self.assertIn("slot held: active_live_test_owner", self.run_in("skyrim", "-c", waits, "new").stdout)    # x4run looks for it
+
+    def test_the_printed_command_ends_the_older_run_also_when_the_name_is_used_in_both_ledgers(self):
+        own = self.own("skyrim", {"updated": None, "active_live_test_owner": "souls"})
+        self.assertEqual(self.claim("x4", "souls")[0], 0)                      # X4 cannot see Skyrim's older ledger
+        for command in ("release", "release"):
+            code, answer = self.claims("skyrim", "--ledger", str(own), command, "active_live_test_owner", "--owner", "souls")
+            self.assertEqual(code, 0, answer)
+        self.assertEqual(self.held("x4"), {"souls"})
+        self.assertIsNone(json.loads(own.read_text(encoding="utf-8"))["active_live_test_owner"])
+
+    def test_renewing_an_older_claim_does_not_pass_by_a_run_of_another_toolkit(self):
+        own = self.own("skyrim", {"updated": None})
+        self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "souls", "--reason", "r",
+                    "--session-claim")
+        self.assertEqual(self.claim("x4", "ships")[0], 0)
+        code, answer = self.claim("skyrim", "souls")
+        self.assertEqual(code, 3, answer)
+        self.assertIn("'ships'", answer["refused"])
+
+    def test_touch_keeps_a_claim_alive_in_both_ledgers(self):
+        own = self.own("skyrim", {"updated": None})
+        self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "souls", "--reason", "r",
+                    "--session-claim")
+        text = own.read_text(encoding="utf-8")
+        own.write_text(re.sub(r'"last_activity": "[^"]*"', '"last_activity": "2026-01-01T00:00:00+00:00"', text), encoding="utf-8")
+        self.assertEqual(self.claims("skyrim", "claim", "active_shared_config_owner", "--owner", "souls", "--reason", "r",
+                                     "--session-claim")[0], 0)
+        code, answer = self.claims("skyrim", "touch", "--owner", "souls")
+        self.assertEqual(code, 0, answer)
+        self.assertNotIn("2026-01-01", own.read_text(encoding="utf-8"))
+
+    def test_an_older_claim_cannot_wait_for_the_user(self):
+        """Nobody starts beside the older ledger, so the mark would promise other sessions a slot they never get."""
+        own = self.own("skyrim", {"updated": None})
+        self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "souls", "--reason", "r",
+                    "--session-claim")
+        code, answer = self.claims("skyrim", "await-user", "--owner", "souls")
+        self.assertEqual(code, 3, answer)
+        self.assertIn("release", answer["refused"])
+
+    def test_a_launch_hold_beside_an_older_run_counts_as_that_runs(self):
+        self.own("skyrim", {"updated": None, "active_live_test_owner": "old"})
+        marker = self.base / "HOLD"
+        marker.write_text("", encoding="utf-8")
+        self.shared.parent.mkdir(parents=True)
+        Path(str(self.shared) + ".launch-holds.json").write_text(json.dumps([{"path": str(marker)}]), encoding="utf-8")
+        holds = "import sys; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+                "print([h['verdict'] for h in s.launch_holds()])"
+        self.assertEqual(self.run_in("skyrim", "-c", holds).stdout.strip(), "['under-claim']")
+        turn = TURN.replace("files=[])", "files=[], honors_holds=True)").replace(
+            "s.take_turn(sys.argv[1], games=lambda: [])", "print(s.take_turn(sys.argv[1], games=lambda: []))")
+        self.assertNotIn("needs_decision", self.run_in("skyrim", "-c", turn, "new").stdout)
+
+    def test_a_run_in_the_pcs_ledger_ends_beside_an_older_one_that_cannot_be_read(self):
+        self.assertEqual(self.claim("skyrim", "souls")[0], 0)
+        self.own("skyrim", {}).write_text("{ not json", encoding="utf-8")
+        self.assertEqual(self.claims("skyrim", "release", "active_live_test_owner", "--owner", "souls"),
+                         (0, {"slot": "active_live_test_owner", "released": True}))
+
+    def test_a_second_run_under_the_same_name_does_not_queue_beside_the_first(self):
+        """Both slots are already that owner's, so it would get a turn at once and could start a second game."""
+        twice = "import sys, os, subprocess; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+                "s.enqueue('souls', 'test', os.getpid(), 'private', files=[])\ns.take_turn('souls', games=lambda: [])\n" \
+                "child = subprocess.run([sys.executable, '-B', '-c', \"import sys, os; sys.path.insert(0, 'tools')\\n" \
+                "from modding_harness import shared_claims as s\\ns.enqueue('souls', 'test', os.getpid(), 'private', files=[])\"], " \
+                "capture_output=True, text=True)\nprint(child.returncode, child.stderr)"
+        done = self.run_in("skyrim", "-c", twice)
+        self.assertIn("still runs in process", done.stdout, done.stderr)
 
     def test_the_queue_shows_what_waits_in_the_older_ledger(self):
         own = self.own("skyrim", {"updated": None})
