@@ -1420,6 +1420,10 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
                 # real backup (4.5.0 review F1): the previous turn is restored first.
                 raise Refused("{!r} still has an unfinished earlier turn on {}: {}; restore it before queueing "
                               "again".format(owner, slot, unfinished))
+        # Before the backup: one that cannot be checked delays the turn, and the next poll makes the backup folder.
+        ended_play = [slot for slot in SLOTS if ledger.value.get(slot) == owner
+                      and (ledger.details(slot) or {}).get("kind") == "play" and ledger.details(slot).get("pid") is not None
+                      and not alive(int(ledger.details(slot)["pid"]), str(ledger.details(slot).get("pid_start") or ""))]
         if ticket.get("files") or ticket.get("game_files"):
             folder = _contexts_dir(ledger_file) / ticket["ticket"]
             try:
@@ -1447,10 +1451,8 @@ def take_turn(owner, path=None, now=None, alive=process_alive, games=None) -> di
                               "context": context, "why": note["why"]})
         tickets.pop(0)
         for slot in SLOTS:
-            played = ledger.details(slot) or {}
-            if ledger.value.get(slot) == owner and played.get("kind") == "play" and not alive(
-                    int(played["pid"]), str(played.get("pid_start") or "")):
-                ledger.table(DETAILS).pop(key(slot))      # its game has exited: kept, the row would let anyone release this run
+            if slot in ended_play:                        # kept, the row would let anyone release this run
+                ledger.table(DETAILS).pop(key(slot))
                 ledger.value[slot] = None
             if ledger.value.get(slot) == owner:
                 # Already OWNER's before this turn (a claim for other work): it stays that claim, so the run's

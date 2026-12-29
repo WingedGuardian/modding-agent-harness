@@ -303,6 +303,22 @@ class OneLedgerPerPC(unittest.TestCase):
         done = self.run_in("skyrim", "-c", steps)
         self.assertEqual(done.stdout.strip(), "True [('process', True), ('process', True)]", done.stderr)
 
+    def test_a_play_session_that_cannot_be_checked_delays_the_turn_and_leaves_no_backup(self):
+        """The game's process number may now belong to a system service. The next poll has to be able to take the turn."""
+        listed = self.base / "test.ini"
+        listed.write_text("original", encoding="utf-8")
+        steps = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\nme = os.getpid()\n" \
+                "book = s.Ledger(s.machine_ledger())\n" \
+                "for slot in s.SLOTS:\n    book.value[slot] = 'souls'\n    book.table(s.DETAILS)[s.key(slot)] = {'owner': 'souls', " \
+                "'kind': 'play', 'pid': 4, 'pid_start': 'x', 'reason': 'play session: queued launch: r'}\n" \
+                "book.save(s.now_utc())\ns.enqueue('souls', 'test', me, 'private', files=[sys.argv[1]])\n" \
+                "def unknown(pid, start):\n    if pid == 4: raise s.Unknown('cannot be opened')\n    return True\n" \
+                "try: s.take_turn('souls', games=lambda: [], alive=unknown)\nexcept s.Unknown: print('waits')\n" \
+                "print(s.take_turn('souls', games=lambda: [], alive=lambda pid, start: pid != 4)['turn'])"
+        self.shared.parent.mkdir(parents=True, exist_ok=True)
+        done = self.run_in("skyrim", "-c", steps, str(listed))
+        self.assertEqual(done.stdout.split(), ["waits", "True"], done.stderr)
+
     def test_the_queue_shows_what_waits_in_the_older_ledger(self):
         own = self.own("skyrim", {"updated": None})
         both = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
