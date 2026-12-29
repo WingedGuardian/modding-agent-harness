@@ -3,6 +3,7 @@ The queue itself is tested in the toolkits, against their vendored copy of this 
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -176,10 +177,12 @@ class OneLedgerPerPC(unittest.TestCase):
 
     def test_the_printed_command_ends_the_older_run_also_when_the_name_is_used_in_both_ledgers(self):
         own = self.own("skyrim", {"updated": None, "active_live_test_owner": "souls"})
+        refused = self.claim("skyrim", "other")[1]["refused"]
         self.assertEqual(self.claim("x4", "souls")[0], 0)                      # X4 cannot see Skyrim's older ledger
-        for command in ("release", "release"):
-            code, answer = self.claims("skyrim", "--ledger", str(own), command, "active_live_test_owner", "--owner", "souls")
-            self.assertEqual(code, 0, answer)
+        said = re.findall(r"`python tools/shared_claims.py ([^`]*release [^`]*)`", refused)
+        self.assertEqual(len(said), 1, refused)
+        code, answer = self.claims("skyrim", *shlex.split(said[0].replace("\\", "/")))
+        self.assertEqual(code, 0, answer)
         self.assertEqual(self.held("x4"), {"souls"})
         self.assertIsNone(json.loads(own.read_text(encoding="utf-8"))["active_live_test_owner"])
 
@@ -213,6 +216,32 @@ class OneLedgerPerPC(unittest.TestCase):
         self.assertEqual(code, 3, answer)
         self.assertIn("release", answer["refused"])
 
+    def test_a_setting_that_names_the_toolkits_own_ledger_makes_it_an_ordinary_one(self):
+        own = self.own("skyrim", {"updated": None})
+        self.assertEqual(self.claim("x4", "leftover")[0], 0)                   # in the PC's ledger, which is not used here
+        for setting in ("variable", "pin"):
+            env = {"SHARED_CLAIMS_LEDGER": str(own)} if setting == "variable" else {}
+            if setting == "pin":
+                (self.shared.parent / "machine-ledger.json").write_text(json.dumps({"ledger": str(own)}), encoding="utf-8")
+            for step in (["claim", "active_live_test_owner", "--owner", "souls", "--reason", "r", "--session-claim"],
+                         ["claim", "active_live_test_owner", "--owner", "souls", "--reason", "r", "--session-claim"],
+                         ["await-user", "--owner", "souls"], ["release", "active_live_test_owner", "--owner", "souls"]):
+                code, answer = self.claims("skyrim", *step, **env)
+                self.assertEqual(code, 0, (setting, step, answer))
+
+    def test_touch_refreshes_the_pcs_ledger_also_when_the_older_one_is_busy(self):
+        own = self.own("skyrim", {"updated": None})
+        self.claims("skyrim", "--ledger", str(own), "claim", "active_live_test_owner", "--owner", "souls", "--reason", "r",
+                    "--session-claim")
+        self.claims("skyrim", "claim", "active_shared_config_owner", "--owner", "souls", "--reason", "r", "--session-claim")
+        self.shared.write_text(re.sub(r'"last_activity": "[^"]*"', '"last_activity": "2026-01-01T00:00:00+00:00"',
+                                      self.shared.read_text(encoding="utf-8")), encoding="utf-8")
+        busy = "import sys; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\ns.LOCK_TIMEOUT = 0.3\n" \
+               "s._Lock.__init__.__defaults__ = (0.3,)\nwith s._Lock(s.lock_path(s.OWN_LEDGER)):\n    print(s.touch('souls'))"
+        done = self.run_in("skyrim", "-c", busy)
+        self.assertIn("active_shared_config_owner", done.stdout, done.stderr)
+        self.assertNotIn("2026-01-01", self.shared.read_text(encoding="utf-8"))
+
     def test_a_launch_hold_beside_an_older_run_counts_as_that_runs(self):
         self.own("skyrim", {"updated": None, "active_live_test_owner": "old"})
         marker = self.base / "HOLD"
@@ -224,7 +253,9 @@ class OneLedgerPerPC(unittest.TestCase):
         self.assertEqual(self.run_in("skyrim", "-c", holds).stdout.strip(), "['under-claim']")
         turn = TURN.replace("files=[])", "files=[], honors_holds=True)").replace(
             "s.take_turn(sys.argv[1], games=lambda: [])", "print(s.take_turn(sys.argv[1], games=lambda: []))")
-        self.assertNotIn("needs_decision", self.run_in("skyrim", "-c", turn, "new").stdout)
+        said = self.run_in("skyrim", "-c", turn, "new").stdout
+        self.assertIn("'turn': False", said)
+        self.assertNotIn("needs_decision", said)
 
     def test_a_run_in_the_pcs_ledger_ends_beside_an_older_one_that_cannot_be_read(self):
         self.assertEqual(self.claim("skyrim", "souls")[0], 0)
@@ -241,6 +272,36 @@ class OneLedgerPerPC(unittest.TestCase):
                 "capture_output=True, text=True)\nprint(child.returncode, child.stderr)"
         done = self.run_in("skyrim", "-c", twice)
         self.assertIn("still runs in process", done.stdout, done.stderr)
+
+    def test_a_second_run_gets_no_turn_beside_one_that_took_over_the_first_turn_meanwhile(self):
+        """A run kept with --hold: its process is gone, so another may queue. Then the reconfirmed run takes the turn over."""
+        steps = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\n" \
+                "gone = lambda pid, start: False\nhere = lambda pid, start: True\nme, parent = os.getpid(), os.getppid()\n" \
+                "s.enqueue('souls', 'test', parent, 'private', files=[])\ns.take_turn('souls', games=lambda: [])\n" \
+                "s.enqueue('souls', 'test', me, 'private', files=[], alive=lambda pid, start: pid == me)\n" \
+                "book = s.Ledger(s.machine_ledger())\n" \
+                "if sys.argv[1] == 'child':\n" \
+                "    for slot in s.SLOTS: book.details(slot).update(pid=99999999, child_run={'pid': parent, 'pid_start': 'x'})\n" \
+                "    book.save(s.now_utc())\n" \
+                "print(s.take_turn('souls', games=lambda: [], alive=lambda pid, start: pid in (me, parent)))"
+        for run in ("rebound", "child"):
+            done = self.run_in("skyrim", "-c", steps, run)
+            self.assertIn("still runs in process", done.stderr, (run, done.stdout))
+            self.shared.unlink()
+
+    def test_a_turn_after_the_owners_own_play_session_is_not_marked_as_that_play_session(self):
+        """The mark says: ended as soon as that game has exited. Another session could release the new run while it prepares."""
+        steps = "import sys, os; sys.path.insert(0, 'tools')\nfrom modding_harness import shared_claims as s\nme = os.getpid()\n" \
+                "book = s.Ledger(s.machine_ledger())\n" \
+                "for slot in s.SLOTS:\n    book.value[slot] = 'souls'\n    book.table(s.DETAILS)[s.key(slot)] = {'owner': 'souls', " \
+                "'kind': 'play', 'pid': 99999999, 'pid_start': 'x', 'reason': 'play session: queued launch: r', " \
+                "'claimed_at': '2026-01-01T00:00:00+00:00', 'last_activity': '2026-01-01T00:00:00+00:00'}\n" \
+                "book.save(s.now_utc())\ns.enqueue('souls', 'test', me, 'private', files=[])\n" \
+                "print(s.take_turn('souls', games=lambda: [])['turn'], [(s.Ledger(s.machine_ledger()).details(x)['kind'], " \
+                "s.Ledger(s.machine_ledger()).details(x)['pid'] == me) for x in s.SLOTS])"
+        self.shared.parent.mkdir(parents=True, exist_ok=True)
+        done = self.run_in("skyrim", "-c", steps)
+        self.assertEqual(done.stdout.strip(), "True [('process', True), ('process', True)]", done.stderr)
 
     def test_the_queue_shows_what_waits_in_the_older_ledger(self):
         own = self.own("skyrim", {"updated": None})
