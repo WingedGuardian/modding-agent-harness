@@ -77,12 +77,12 @@ RESUME_WAIT_S = 2.0                # how long a returning conversation waits for
 TAKE_BACK_TRIES = 20               # tool calls over which a Codex server keeps trying to take its old name back
 NO_MAIL = "No unread messages."
 # Handing mail to a session starts it, with nobody watching. So there is a limit per session, and a switch the user can
-# set to "off". The limits stop a loop, not work: 14 messages in an hour and 25 in a day were real use (2026-12-26).
+# set to "off". The limits stop a loop, not work: 19 messages in an hour and 100 in a day were real use (2026-12-29).
 WAKE_ENV = "MODDING_HARNESS_MAILBOX_WAKE"
 WAKE_OFF_FILE = "OFF"              # <store>/wake/OFF: off for every process at once, whatever its environment
-WAKE_CAP = 20                      # deliveries one session gets per WAKE_WINDOW_S; past it mail waits
+WAKE_CAP = 60                      # deliveries one session gets per WAKE_WINDOW_S; past it mail waits
 WAKE_WINDOW_S = 3600
-WAKE_DAY_CAP = 100                 # and per 24 hours
+WAKE_DAY_CAP = 500                 # and per 24 hours
 WAKE_POLL_S = 2.0
 DELIVERY_BYTES = 24000             # characters handed over at once, quoted: a Windows command line ends at 32,767
 NOTHING_WAITS = "it is idle and nothing waits for its mail, as after a turn that its user interrupted"
@@ -631,8 +631,14 @@ class Mailbox:
             times = self._wake_times(name)
         except OSError:
             return "its delivery history cannot be read"
-        return "it reached the limit of {} messages an hour or {} a day".format(WAKE_CAP, WAKE_DAY_CAP) \
-            if self._capped(times, time.time()) else ""
+        now = time.time()
+        limit, until = self._limit(times, now)
+        if not limit:
+            return ""
+        until = datetime.datetime.fromtimestamp(until + 60)     # in whole minutes, and never too early
+        today = until.date() == datetime.datetime.fromtimestamp(now).date()
+        return "it reached the limit of {}; the next one goes at {}. If that is too late, tell your user".format(
+            limit, until.strftime("%H:%M" if today else "%Y-%m-%d %H:%M"))
 
     @staticmethod
     def _codex_thread(rec) -> str:
@@ -781,7 +787,7 @@ class Mailbox:
         try:
             with locking.exclusive(self._dir("wake") / (name + ".lock"), wait=2.0):
                 times = self._wake_times(name)
-                if self._capped(times, now):                # before any other file is opened
+                if self._limit(times, now)[0]:              # before any other file is opened
                     return None
                 holder = (self.record(name) or {}).get("token")
                 if token is not None and holder != token:
@@ -1156,10 +1162,14 @@ class Mailbox:
                 and abs(t) < 1e12] if isinstance(times, list) else []
 
     @staticmethod
-    def _capped(times, now) -> bool:
-        since = [now - t for t in times if now - t >= 0]     # a time in the future is no history
-        return sum(1 for age in since if age < WAKE_WINDOW_S) >= WAKE_CAP or \
-            sum(1 for age in since if age < 86400) >= WAKE_DAY_CAP
+    def _limit(times, now) -> tuple:
+        """(the limit that is reached, when the next delivery is free); ("", 0.0) below both. The one that lasts longer."""
+        newest = sorted((t for t in times if t <= now), reverse=True)     # a time in the future is no history
+        reached = [(newest[cap - 1] + span, "{} messages in {}".format(cap, words))
+                   for cap, span, words in ((WAKE_CAP, WAKE_WINDOW_S, "an hour"), (WAKE_DAY_CAP, 86400, "24 hours"))
+                   if len(newest) >= cap and now - newest[cap - 1] < span]
+        until, words = max(reached, default=(0.0, ""))
+        return words, until
 
 
 def claude_sessions() -> dict:

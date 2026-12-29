@@ -789,9 +789,20 @@ class Claiming(StoreCase):
         self.assertTrue(self.claim(start + 86400 + mailbox.WAKE_DAY_CAP * step))
 
     def test_the_limits_leave_room_for_a_working_day(self):
-        """2026-12-26: two sessions working together exchanged 14 messages in an hour and 25 in a day."""
-        self.assertGreater(mailbox.WAKE_CAP, 14)
-        self.assertGreater(mailbox.WAKE_DAY_CAP, 3 * 25)
+        """2026-12-29: one session got 19 messages in its busiest hour and 100 in a day, all of them work."""
+        self.assertGreaterEqual(mailbox.WAKE_CAP, 3 * 19)
+        self.assertGreaterEqual(mailbox.WAKE_DAY_CAP, 5 * 100)
+
+    def test_a_reached_limit_says_which_one_and_when_the_next_message_goes(self):
+        now, hour = 1_900_000_000.0, [1_900_000_000.0 - 600 - n for n in range(mailbox.WAKE_CAP)]
+        self.assertEqual(mailbox.Mailbox._limit(hour[1:], now), ("", 0.0))
+        self.assertEqual(mailbox.Mailbox._limit(hour, now), ("{} messages in an hour".format(mailbox.WAKE_CAP),
+                                                           hour[-1] + mailbox.WAKE_WINDOW_S))
+        day = [now - 7200 - 60 * n for n in range(mailbox.WAKE_DAY_CAP)]
+        self.assertEqual(mailbox.Mailbox._limit(day, now), ("{} messages in 24 hours".format(mailbox.WAKE_DAY_CAP), day[-1] + 86400))
+        both = mailbox.Mailbox._limit(hour + day, now)                      # the later of the two counts
+        self.assertIn("24 hours", both[0])
+        self.assertEqual(mailbox.Mailbox._limit([t for t in hour + day if both[1] - t < 86400], both[1])[0], "")
 
     def test_the_off_switch_in_the_environment_claims_nothing(self):
         self.alice.send("codex-souls", "x")
@@ -2850,7 +2861,9 @@ class SendingToCodex(StoreCase):
         mailbox.set_wake(True, self.base)
         (self.base / "wake" / "codex-skyrim.json").write_text(
             json.dumps({"times": [time.time()] * mailbox.WAKE_CAP}), encoding="utf-8")
-        self.assertIn("reached the limit", self.alice.send("codex-skyrim", "hello"))
+        answer = self.alice.send("codex-skyrim", "hello")
+        self.assertRegex(answer, r"reached the limit of {} messages in an hour; the next one goes at (\d{{4}}-\d\d-\d\d )?\d\d:\d\d".format(mailbox.WAKE_CAP))
+        self.assertIn("tell your user", answer)
         self.assertEqual((self.codex.given, len(self.files("inbox"))), ([], 2))
 
     def test_a_codex_server_sweeps_and_keeps_doing_so_after_a_look_that_raised(self):

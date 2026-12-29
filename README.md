@@ -374,8 +374,9 @@ never shows as live. It offers four tools: `read`, `send`, `sessions` and `join`
   conversation from one kind of Codex window to the other while a stored message waits can cause such a repeat.) For
   Claude Code a message counts as read once the turn-end hook has written it out; Claude Code confirms nothing beyond
   that, so a window closed in that instant can still lose one.
-- **Limits:** 20 deliveries an hour and 100 a day to one session, so two agents cannot answer each other without end;
-  past that, mail waits. The limits belong to the name.
+- **Limits:** 60 deliveries an hour and 500 a day to one session, so two agents cannot answer each other without end;
+  past that, mail waits, and the sender is told which limit it is and when the next message goes. The limits belong to
+  the name.
 - **Off:** `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that every
   waiter and server sees within seconds. `MODDING_HARNESS_MAILBOX_WAKE=off` does the same for the processes that have
   it set. `wake on` is refused unless a person runs it at a terminal: that stops an agent that a message asked, and is
