@@ -243,8 +243,11 @@ class MailboxNoticeTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         box = mailbox.Mailbox()
-        self.me = box.join("claude-skyrim", host="claude", project="w",
-                           host_process=processes.process_identity(os.getpid()))
+        host = processes.process_identity(os.getpid())
+        patcher = mock.patch.object(processes, "host_process", return_value=host)      # the hook's own host program
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.me = box.join("claude-skyrim", host="claude", project="w", host_process=host)
         self.other = box.join("codex-souls", host="codex", project="w")
         self.addCleanup(self.me.close)
         self.addCleanup(self.other.close)
