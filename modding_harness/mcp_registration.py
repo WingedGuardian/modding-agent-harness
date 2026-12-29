@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 
@@ -64,7 +65,10 @@ def _newline(data) -> bytes:
     return b"\r\n" if data and b"\r\n" in data else b"\n"
 
 
-def _write(path: Path, data: bytes) -> None:
+def _write(path: Path, data: bytes, like=None) -> None:
+    """Replace PATH's content. It keeps its access mode, or takes that of LIKE; a link stays one."""
+    path = path.resolve() if path.is_symlink() else path
+    like = path if like is None else like
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(".part-" + uuid.uuid4().hex)
     with open(part, "xb") as stream:
@@ -72,6 +76,8 @@ def _write(path: Path, data: bytes) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     try:
+        if like.exists():
+            shutil.copymode(like, part)
         os.replace(part, path)
     except BaseException:
         part.unlink(missing_ok=True)
@@ -111,7 +117,7 @@ def _commit(root: Path, state: Path, agent, name, changes) -> list:
             first_sha, backup, edited = _sha(before), None, bool(old)
             if before is not None:
                 backup = str(Path(state) / "config-backups" / "{}-{}".format(stamp, rel.replace("/", "_")))
-                _write(Path(backup), before)
+                _write(Path(backup), before, like=path)
         _write(path, after)
         _write(_receipt_path(state, agent, name, rel),
                (json.dumps(dict(facts, path=str(path), before=first_sha, after=_sha(after), backup=backup,

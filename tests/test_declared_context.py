@@ -144,9 +144,12 @@ class DeclaredFilesCases(unittest.TestCase):
                     os.utime(self.config, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000000))
 
         with mock.patch.object(declared_context.durable, "_chunks", change_already_hashed_prefix):
-            report = context.restore()
-        self.assertIn("changed while being checked", report["kept"][str(self.config)])
-        self.assertEqual(self.config.read_bytes(), b"x" + candidate[1:])
+            with self.assertRaisesRegex(declared_context.DeclaredRetry, "changed while being checked"):
+                context.restore()                                    # the next try sees what the file holds then
+            self.assertEqual(self.config.read_bytes(), b"x" + candidate[1:])
+            reads = 9
+            report = context.restore(give_up=True)
+        self.assertTrue(report["merged"] or report["kept"] or report["restored"], report)
 
     def test_backup_changed_during_restore_is_never_installed(self):
         context = self.capture([self.config])

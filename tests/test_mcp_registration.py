@@ -1,5 +1,6 @@
 """Adding one stdio MCP server to a project for Claude Code and Codex (modding_harness.mcp_registration)."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -104,6 +105,25 @@ class Claude(Base):
         backups = list((self.state / "config-backups").glob("*.mcp.json*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), '{"mcpServers": {}}')
+
+
+class FileModes(Base):
+    @unittest.skipIf(os.name == "nt", "file modes and plain links are POSIX here")
+    def test_a_private_settings_file_stays_private_and_a_linked_one_stays_a_link(self):
+        real = self.root / "kept-elsewhere.json"
+        real.write_text('{"env": {"KEY": "value"}}\n', encoding="utf-8")
+        real.chmod(0o600)
+        local = self.root / ".claude/settings.local.json"
+        local.parent.mkdir()
+        local.symlink_to(real)
+        self.add("claude")
+        backups = [p for p in self.state.rglob("*settings.local.json") if "config-backups" in str(p)]
+        self.assertTrue(local.is_symlink())
+        self.assertIn("agent-mailbox", real.read_text(encoding="utf-8"))
+        self.assertEqual({p.stat().st_mode & 0o777 for p in (real, *backups)}, {0o600})
+        self.remove("claude")
+        self.assertTrue(local.is_symlink())
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
 
 
 class Antigravity(Base):

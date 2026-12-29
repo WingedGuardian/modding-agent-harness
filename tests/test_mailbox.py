@@ -583,6 +583,19 @@ class NoticeMatching(StoreCase):
         alice.send("claude-other", "hi")
         self.assertIn("1 unread", self.box.notice(ancestors=[host], session_id="after-clear"))
 
+    def test_an_agent_started_from_a_sessions_shell_is_not_told_about_that_sessions_mail(self):
+        """`codex exec` or `claude -p` in a Claude Code session's shell: a farther ancestor is not the hook's own host."""
+        host, outer = processes.process_identity(os.getpid()), {"pid": 77, "start": "ft:1"}
+        alice = self.join("alice")
+        self.join("claude-skyrim", host_process=host, session_id="outer")
+        alice.send("claude-skyrim", "hi")
+        raw = json.dumps({"session_id": "inner"}).encode()
+        with mock.patch.object(processes, "ancestors", return_value=[outer, host]):
+            with mock.patch.object(processes, "host_process", return_value=outer):
+                self.assertEqual(mailbox.notice_from_hook(raw, box=self.box), "")
+            with mock.patch.object(processes, "host_process", return_value=host):
+                self.assertIn("1 unread", mailbox.notice_from_hook(raw, box=self.box))
+
     def test_an_exact_session_id_outranks_a_host_process_match(self):
         host = processes.process_identity(os.getpid())
         alice = self.join("alice")
@@ -938,6 +951,7 @@ class WaitingForMail(StoreCase):
         kw.setdefault("sleep", lambda s: None)
         kw.setdefault("chain", [])
         kw.setdefault("environ", {})
+        kw.setdefault("least", 0)
         return mailbox.wait_for_mail(self.raw if raw is None else raw, box=self.box, **kw)
 
     def test_mail_already_waiting_is_delivered_at_once_and_is_read_then(self):
@@ -948,6 +962,21 @@ class WaitingForMail(StoreCase):
         self.assertIn("> ready\n> for you", text)
         self.assertEqual(self.me.read(), mailbox.NO_MAIL)
         self.assertEqual(len(list((self.base / "read" / "claude-skyrim").glob("*.json"))), 1)
+
+    def test_a_waiter_that_finds_mail_at_once_still_lives_three_seconds(self):
+        """Claude Code drops the wake of a hook that ends quickly for the ninth time in a row (measured on 2.1.358: 0.3 s
+        apart it did, 2 s apart it did not), and the message would count as read."""
+        self.alice.send("claude-skyrim", "ready")
+        now, unread = [100.0], []
+
+        def sleep(seconds):
+            unread.append(self.box.unread("claude-skyrim"))
+            now[0] += seconds
+        code, _ = self.wait(max_seconds=60, least=mailbox.WAKE_LEAST_S, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(code, mailbox.WAKE_EXIT)
+        self.assertGreaterEqual(now[0], 103.0)
+        self.assertLess(now[0], 106.0)
+        self.assertEqual(set(unread), {1})                                           # nobody has it before that
 
     def test_messages_count_as_read_only_once_they_are_written_out(self):
         self.alice.send("claude-skyrim", "not lost")
@@ -2964,6 +2993,19 @@ class WhatASenderIsTold(StoreCase):
         old = time.time() - mailbox.WAIT_MAX_S - 60                                  # its waiter has ended
         os.utime(turn, (old, old))
         self.assertIn("no longer waits", self.told("claude-x4")[0])
+
+    def test_an_idle_claude_session_in_which_nothing_waits_is_not_called_busy(self):
+        """The user interrupted a turn that a message had started: no turn-end hook ran, so no waiter came back."""
+        self.join("claude-x4", session_id="sid-x4")
+        (self.base / "wake").mkdir(exist_ok=True)
+        (self.base / "wake" / "claude-x4.turn").write_text("{}", encoding="utf-8")
+        for state, said in (("idle", "nothing waits for its mail"), ("busy", "when its running turn ends"),
+                            ("", "when its running turn ends")):
+            with mock.patch.object(mailbox, "claude_sessions", return_value={"sid-x4": {"title": "", "state": state}}):
+                self.assertIn(said, self.told("claude-x4")[0], state)
+        with mock.patch.object(mailbox, "claude_sessions", return_value={"sid-x4": {"title": "", "state": "idle"}}), \
+                mock.patch.object(self.box, "waiting", return_value=True):
+            self.assertEqual(self.box.unreachable("claude-x4"), "")
 
     def test_a_message_a_waiting_session_takes_at_once_is_called_delivered(self):
         bob = self.join("claude-x4")

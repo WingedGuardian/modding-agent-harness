@@ -85,9 +85,13 @@ WAKE_WINDOW_S = 3600
 WAKE_DAY_CAP = 100                 # and per 24 hours
 WAKE_POLL_S = 2.0
 DELIVERY_BYTES = 24000             # characters handed over at once, quoted: a Windows command line ends at 32,767
+NOTHING_WAITS = "it is idle and nothing waits for its mail, as after a turn that its user interrupted"
 SEND_WAIT_S = 5.0                  # how long `send` looks whether a waiting session has taken the message
 HANDED_S = 60                      # open and idle for this long without a message on its way: it was lost
 SWEEP_S = 15.0                     # how often a Codex server looks for mail that waited for a closed conversation
+WAKE_LEAST_S = 3.0                 # a waiter hands nothing over before this: Claude Code drops the wake of a hook that
+#                                    ends quickly for the ninth time in a row, and the message would count as read
+#                                    (measured on 2.1.358: 0.3 s apart it did, 2 s apart it did not)
 WAIT_MAX_S = 6 * 3600              # one waiter's life, counted from its own turn end; the hook timeout must be longer
 WAKE_EXIT = 10                     # `wait` exits with this to say "wake". Never 2: Python itself exits 2 when it
 #                                    cannot open the script or parse its arguments, and a hook that passed that
@@ -609,6 +613,8 @@ class Mailbox:
             if ended > WAIT_MAX_S:
                 return "its last turn ended over {} hours ago, and it no longer waits for mail".format(
                     WAIT_MAX_S // 3600)
+            if claude_sessions().get(rec.get("session_id") or "", {}).get("state") == "idle" and not self.waiting(name):
+                return NOTHING_WAITS
         elif host == "antigravity":
             if not self.waiting(name):
                 return "its agent has not started the command that waits for its mail"
@@ -718,11 +724,13 @@ class Mailbox:
                 return self._handed_answer(to, outcome, why)
         elif live:
             why, until = self.unreachable(to), time.monotonic() + SEND_WAIT_S
-            while not why and time.monotonic() < until:
+            # Its turn may have ended this instant, and its waiter be starting: that is looked at again below.
+            while (not why or why == NOTHING_WAITS) and time.monotonic() < until:
                 # Not "gone from the inbox": it is out of there while it is being given, and may come back.
                 if (self.base / "read" / to / (stamp + ".json")).exists():
                     return "Delivered to {0}: it is working on it now. Its answer comes to you as a message.".format(to)
                 time.sleep(0.1)
+            why = self.unreachable(to)
             return ("Sent to {}: it is in that session's inbox and not read yet. {} Report it as sent, not as read, "
                     "until it answers; `sessions` shows how many of your messages it has not read.".format(
                         to, "It cannot be started for it now: {}. It sees the message at its next turn; ask the user "
@@ -1040,11 +1048,12 @@ class Mailbox:
         return removed
 
     # -- the per-prompt notice
-    def notice(self, ancestors, session_id=None) -> str:
+    def notice(self, ancestors, session_id=None, only=None) -> str:
         """MAILBOX line(s) for the caller's own session: the one whose host session id equals the caller's, else the
         one whose host process is the caller's NEAREST matching ancestor (Claude Code's /clear starts a new session
         id in the same process). Only inboxes with a pending marker are looked at, and at most a few files per inbox
-        are opened."""
+        are opened. ONLY: as in `own_session`."""
+        allowed = (only.get("pid"), only.get("start")) if isinstance(only, dict) else None
         pending = self.base / "pending"
         names = sorted(p.name for p in pending.iterdir() if NAME_RE.match(p.name)) if pending.is_dir() else []
         order = {(p.get("pid"), p.get("start")): i for i, p in enumerate(ancestors or ()) if isinstance(p, dict)}
@@ -1064,7 +1073,9 @@ class Mailbox:
             elif sid and session_id and rec.get("host") in MANY_PER_PROCESS:
                 continue                                    # another conversation under the same host process
             else:                                           # by host process (also after /clear gave a new id)
-                rank = order.get((host.get("pid"), host.get("start"))) if host.get("pid") else None
+                key = (host.get("pid"), host.get("start"))
+                near = only is not False and (allowed is None or key == allowed)
+                rank = order.get(key) if near and host.get("pid") else None
             if rank is None or not self.unread(name) or not self.live(name):
                 continue
             if best is None or rank < best:
@@ -1233,7 +1244,7 @@ def _newer_waiter(turn: Path, mine: str) -> bool:
 
 
 def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S, sleep=time.sleep,
-                  clock=time.monotonic, environ=None, chain=None, show=None):
+                  clock=time.monotonic, environ=None, chain=None, show=None, least=WAKE_LEAST_S):
     """What a turn-end hook runs in the background (Claude Code: a Stop hook marked asyncRewake). `raw` is the
     hook's JSON payload. Returns (WAKE_EXIT, the messages) when this Claude Code session has mail, which is read then;
     else (0, ""): delivery is off, the session is not in the mailbox, it ended or its name changed hands, a newer turn's
@@ -1272,7 +1283,8 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
         mine = uuid.uuid4().hex
         turn = box._dir("wake") / (name + ".turn")
         _write_json(turn, {"waiter": mine})
-        deadline, held = clock() + max_seconds, None
+        began, held = clock(), None
+        deadline = began + max_seconds
         while clock() < deadline:
             attempt = locking.exclusive(box._dir("wake") / (name + ".waiter"), wait=0)
             try:
@@ -1301,6 +1313,9 @@ def wait_for_mail(raw: bytes, box=None, max_seconds=WAIT_MAX_S, poll=WAKE_POLL_S
                     record = box.record(name)
                     if record is not None and record.get("token") != token:
                         break                               # another session holds the name now
+                if mail and clock() - began < least:
+                    sleep(min(poll, 0.5))
+                    continue
                 if mail:
                     claimed = box.claim(name, token=token, environ=environ)
                     if claimed:
@@ -1956,7 +1971,8 @@ def notice_from_hook(raw: bytes, box=None) -> str:
         box = box or Mailbox()
         if not (box.base / "pending").is_dir() or not any((box.base / "pending").iterdir()):
             return ""
-        return box.notice(processes.ancestors(), session_id=sid if isinstance(sid, str) else None)
+        return box.notice(processes.ancestors(), session_id=sid if isinstance(sid, str) else None,
+                          only=processes.host_process() or False)
     except Exception:                                       # noqa: BLE001 -- never fail the prompt
         return ""
 
