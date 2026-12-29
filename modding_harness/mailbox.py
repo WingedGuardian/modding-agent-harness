@@ -613,7 +613,8 @@ class Mailbox:
             if ended > WAIT_MAX_S:
                 return "its last turn ended over {} hours ago, and it no longer waits for mail".format(
                     WAIT_MAX_S // 3600)
-            if claude_sessions().get(rec.get("session_id") or "", {}).get("state") == "idle" and not self.waiting(name):
+            if wake_switch({}, self.base) == "on" and not self.waiting(name) and \
+                    claude_sessions().get(rec.get("session_id") or "", {}).get("state") == "idle":
                 return NOTHING_WAITS
         elif host == "antigravity":
             if not self.waiting(name):
@@ -1070,7 +1071,8 @@ class Mailbox:
             host = rec.get("host_process") if isinstance(rec.get("host_process"), dict) else {}
             if sid and session_id and sid == session_id:
                 rank = -1                                   # the host's own session id: the surest match
-            elif sid and session_id and rec.get("host") in MANY_PER_PROCESS:
+            elif session_id and rec.get("host") in MANY_PER_PROCESS and (
+                    sid or self.conversation(rec["host"], session_id)):
                 continue                                    # another conversation under the same host process
             else:                                           # by host process (also after /clear gave a new id)
                 key = (host.get("pid"), host.get("start"))

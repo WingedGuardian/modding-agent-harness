@@ -596,6 +596,16 @@ class NoticeMatching(StoreCase):
             with mock.patch.object(processes, "host_process", return_value=host):
                 self.assertIn("1 unread", mailbox.notice_from_hook(raw, box=self.box))
 
+    def test_a_codex_conversation_is_not_told_about_mail_for_one_that_never_used_the_mailbox(self):
+        """Both run in Codex's one background process. The mail itself is handed over by its sender."""
+        host = processes.process_identity(os.getpid())
+        alice = self.join("alice")
+        self.join("codex-skyrim", host="codex", host_process=host)
+        self.join("codex-other", host="codex", host_process=host, session_id="thread-other")
+        alice.send("codex-skyrim", "hi")
+        self.assertEqual(self.box.notice(ancestors=[host], session_id="thread-other"), "")
+        self.assertIn("1 unread", self.box.notice(ancestors=[host], session_id="thread-new"))
+
     def test_an_exact_session_id_outranks_a_host_process_match(self):
         host = processes.process_identity(os.getpid())
         alice = self.join("alice")
@@ -3006,6 +3016,9 @@ class WhatASenderIsTold(StoreCase):
         with mock.patch.object(mailbox, "claude_sessions", return_value={"sid-x4": {"title": "", "state": "idle"}}), \
                 mock.patch.object(self.box, "waiting", return_value=True):
             self.assertEqual(self.box.unreachable("claude-x4"), "")
+        mailbox.set_wake(False, self.base)
+        with mock.patch.object(mailbox, "claude_sessions", return_value={"sid-x4": {"title": "", "state": "idle"}}):
+            self.assertIn("switched off", self.box.unreachable("claude-x4"))        # that is why nothing waits
 
     def test_a_message_a_waiting_session_takes_at_once_is_called_delivered(self):
         bob = self.join("claude-x4")

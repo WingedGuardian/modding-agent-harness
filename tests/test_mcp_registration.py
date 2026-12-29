@@ -108,6 +108,17 @@ class Claude(Base):
 
 
 class FileModes(Base):
+    @unittest.skipUnless(os.name == "nt", "Windows does not replace a read-only file")
+    def test_a_read_only_settings_file_is_left_alone_and_no_copy_stays_beside_it(self):
+        config = self.root / ".mcp.json"
+        config.write_text("{}\n", encoding="utf-8")
+        config.chmod(0o444)
+        self.addCleanup(config.chmod, 0o666)
+        with self.assertRaises(OSError):
+            self.add("claude")
+        self.assertEqual(config.read_text(encoding="utf-8"), "{}\n")
+        self.assertEqual([p.name for p in self.root.iterdir() if "part" in p.name], [])
+
     @unittest.skipIf(os.name == "nt", "file modes and plain links are POSIX here")
     def test_a_private_settings_file_stays_private_and_a_linked_one_stays_a_link(self):
         real = self.root / "kept-elsewhere.json"

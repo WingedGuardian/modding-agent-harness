@@ -71,7 +71,8 @@ def _write(path: Path, data: bytes, like=None) -> None:
     like = path if like is None else like
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(".part-" + uuid.uuid4().hex)
-    with open(part, "xb") as stream:
+    private = (lambda name, flags: os.open(name, flags, 0o600)) if like.exists() else None    # until it has LIKE's mode
+    with open(part, "xb", opener=private) as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
@@ -80,6 +81,7 @@ def _write(path: Path, data: bytes, like=None) -> None:
             shutil.copymode(like, part)
         os.replace(part, path)
     except BaseException:
+        part.chmod(0o600)                                   # Windows deletes no read-only file
         part.unlink(missing_ok=True)
         raise
 
