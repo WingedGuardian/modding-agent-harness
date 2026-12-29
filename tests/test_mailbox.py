@@ -18,6 +18,14 @@ from modding_harness import codex_sessions, mailbox, processes
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def next_clock_tick():
+    """Wait until the clock moves on. Windows' clock moves every 16 ms, so two sessions that join right after each other
+    could carry the same time, and which of them held its name first would be a matter of spelling."""
+    now = time.time_ns()
+    while time.time_ns() == now:
+        pass
+
+
 class StoreCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -39,6 +47,7 @@ class StoreCase(unittest.TestCase):
                                 about=kw.get("about", ""), host_process=kw.get("host_process"),
                                 session_id=kw.get("session_id"))
         self.addCleanup(session.close)
+        next_clock_tick()
         return session
 
 
@@ -1590,6 +1599,7 @@ class NamesAreIdentities(StoreCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": sid}):
             server.on_initialize({"clientInfo": {"name": client}})
         self.addCleanup(server.close)
+        next_clock_tick()
         return server
 
     def test_a_stopped_sessions_name_is_not_given_to_another_session(self):
@@ -3266,10 +3276,11 @@ class AntigravitySessions(StoreCase):
 class Processes(unittest.TestCase):
     @unittest.skipUnless(sys.platform in ("win32", "linux"), "no way to ask for another process's command line")
     def test_the_command_line_and_age_of_a_running_process_are_read(self):
-        words = ["-c", "import sys; sys.stdin.read()", "resume", 'a "quoted" word', "caf\u00e9", ""]
-        child = subprocess.Popen([sys.executable] + words, stdin=subprocess.PIPE,
+        words = ["-c", "import sys; print(1, flush=True); sys.stdin.read()", "resume", 'a "quoted" word', "caf\u00e9", ""]
+        child = subprocess.Popen([sys.executable] + words, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  creationflags=0x08000000 if os.name == "nt" else 0)
         try:
+            child.stdout.readline()      # it runs: just after its start, Linux shows a process without its arguments
             self.assertEqual(processes.process_args(child.pid)[-len(words):], words)
             age = processes.process_age(processes.process_identity(child.pid))
             self.assertTrue(-1 <= age < 60, age)

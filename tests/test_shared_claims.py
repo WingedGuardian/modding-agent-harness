@@ -121,7 +121,10 @@ class OneLedgerPerPC(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         listed.write_text("changed by the test", encoding="utf-8")
         self.assertEqual(self.claims("skyrim", "seal", "--owner", "old")[0], 0)
-        self.assertEqual(self.claims("skyrim", "restore", "--owner", "old")[0], 0)
+        # Not through the command: it looks for running games itself, so it refuses outside Windows and while one runs.
+        done = self.run_in("skyrim", "-c", "import sys; sys.path.insert(0, 'tools')\nfrom modding_harness import "
+                                           "shared_claims as s\ns.restore('old', games=lambda: [])")
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(listed.read_text(encoding="utf-8"), "original")
         for slot in ("active_shared_config_owner", "active_live_test_owner"):
             self.assertEqual(self.claims("skyrim", "release", slot, "--owner", "old")[0], 0)
