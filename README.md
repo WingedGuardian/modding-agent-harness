@@ -94,6 +94,13 @@ session claims two slots before it starts a game or changes shared settings, and
 on a PC use one ledger without any setup, `shared-claims.json` in `%LOCALAPPDATA%/modding-agent-harness/shared-claims/`
 (`~/.local/share/...` elsewhere); `machine-ledger.json` there, a conf file or `SHARED_CLAIMS_LEDGER` name another.
 
+`modding_harness/background_desktop.py` (Windows) starts a program on a private desktop, so a test's windows never appear in
+front of the user. What that program starts stays there too. It asks for no right to switch the shown desktop and sends no
+input. `boundary(pids)` says which processes own a window there and which on the user's desktop. `program_windows(pid)` names
+a program's own windows: on a private desktop Windows adds visible windows of its own to it, and a close request sent to one
+of those is lost. Whether a given game runs unseen is for each toolkit to measure. `python -m
+modding_harness.background_desktop --probe FILE` proves the isolation on a machine with a disposable window.
+
 `python -B modding_harness/find_session.py "<what was discussed>"` finds the past Claude Code or Codex session
 where something was discussed, down to the passage. The search is obra/episodic-memory (MIT, local embeddings),
 installed separately; this is the glue around it. It resolves the index directory itself (`EPISODIC_MEMORY_CONFIG_DIR`,
