@@ -635,10 +635,11 @@ class Mailbox:
         limit, until = self._limit(times, now)
         if not limit:
             return ""
+        alone = host != "claude" or until < now - ended + WAIT_MAX_S     # else its waiter has ended before the limit
         until = datetime.datetime.fromtimestamp(until + 60)     # in whole minutes, and never too early
         today = until.date() == datetime.datetime.fromtimestamp(now).date()
-        return "it reached the limit of {}; the next one goes at {}. If that is too late, tell your user".format(
-            limit, until.strftime("%H:%M" if today else "%Y-%m-%d %H:%M"))
+        return "it reached the limit of {}; the next one goes {} {}. If that is too late, tell your user".format(
+            limit, "at" if alone else "when it ends a turn after", until.strftime("%H:%M" if today else "%Y-%m-%d %H:%M"))
 
     @staticmethod
     def _codex_thread(rec) -> str:
@@ -1165,7 +1166,7 @@ class Mailbox:
     def _limit(times, now) -> tuple:
         """(the limit that is reached, when the next delivery is free); ("", 0.0) below both. The one that lasts longer."""
         newest = sorted((t for t in times if t <= now), reverse=True)     # a time in the future is no history
-        reached = [(newest[cap - 1] + span, "{} messages in {}".format(cap, words))
+        reached = [(newest[cap - 1] + span, "{} deliveries in {}".format(cap, words))
                    for cap, span, words in ((WAKE_CAP, WAKE_WINDOW_S, "an hour"), (WAKE_DAY_CAP, 86400, "24 hours"))
                    if len(newest) >= cap and now - newest[cap - 1] < span]
         until, words = max(reached, default=(0.0, ""))

@@ -796,10 +796,10 @@ class Claiming(StoreCase):
     def test_a_reached_limit_says_which_one_and_when_the_next_message_goes(self):
         now, hour = 1_900_000_000.0, [1_900_000_000.0 - 600 - n for n in range(mailbox.WAKE_CAP)]
         self.assertEqual(mailbox.Mailbox._limit(hour[1:], now), ("", 0.0))
-        self.assertEqual(mailbox.Mailbox._limit(hour, now), ("{} messages in an hour".format(mailbox.WAKE_CAP),
+        self.assertEqual(mailbox.Mailbox._limit(hour, now), ("{} deliveries in an hour".format(mailbox.WAKE_CAP),
                                                            hour[-1] + mailbox.WAKE_WINDOW_S))
         day = [now - 7200 - 60 * n for n in range(mailbox.WAKE_DAY_CAP)]
-        self.assertEqual(mailbox.Mailbox._limit(day, now), ("{} messages in 24 hours".format(mailbox.WAKE_DAY_CAP), day[-1] + 86400))
+        self.assertEqual(mailbox.Mailbox._limit(day, now), ("{} deliveries in 24 hours".format(mailbox.WAKE_DAY_CAP), day[-1] + 86400))
         both = mailbox.Mailbox._limit(hour + day, now)                      # the later of the two counts
         self.assertIn("24 hours", both[0])
         self.assertEqual(mailbox.Mailbox._limit([t for t in hour + day if both[1] - t < 86400], both[1])[0], "")
@@ -2862,7 +2862,7 @@ class SendingToCodex(StoreCase):
         (self.base / "wake" / "codex-skyrim.json").write_text(
             json.dumps({"times": [time.time()] * mailbox.WAKE_CAP}), encoding="utf-8")
         answer = self.alice.send("codex-skyrim", "hello")
-        self.assertRegex(answer, r"reached the limit of {} messages in an hour; the next one goes at (\d{{4}}-\d\d-\d\d )?\d\d:\d\d".format(mailbox.WAKE_CAP))
+        self.assertRegex(answer, r"reached the limit of {} deliveries in an hour; the next one goes at (\d{{4}}-\d\d-\d\d )?\d\d:\d\d".format(mailbox.WAKE_CAP))
         self.assertIn("tell your user", answer)
         self.assertEqual((self.codex.given, len(self.files("inbox"))), ([], 2))
 
@@ -3026,6 +3026,20 @@ class WhatASenderIsTold(StoreCase):
         old = time.time() - mailbox.WAIT_MAX_S - 60                                  # its waiter has ended
         os.utime(turn, (old, old))
         self.assertIn("no longer waits", self.told("claude-x4")[0])
+
+    def test_a_claude_session_whose_limit_outlasts_its_waiter_is_said_to_need_another_turn(self):
+        """A waiter lives six hours from its turn end; the daily limit can end later, and then nothing goes by itself."""
+        self.join("claude-x4")
+        (self.base / "wake").mkdir(exist_ok=True)
+        turn, now = self.base / "wake" / "claude-x4.turn", time.time()
+        turn.write_text("{}", encoding="utf-8")
+        for back, alone in ((mailbox.WAIT_MAX_S + 3600, False), (mailbox.WAIT_MAX_S - 3600, True)):
+            (self.base / "wake" / "claude-x4.json").write_text(
+                json.dumps({"times": [now - 86400 + back] * mailbox.WAKE_DAY_CAP}), encoding="utf-8")
+            said = self.box.unreachable("claude-x4")
+            self.assertIn("deliveries in 24 hours", said)
+            self.assertEqual("the next one goes at" in said, alone, said)
+            self.assertEqual("ends a turn after" in said, not alone, said)
 
     def test_an_idle_claude_session_in_which_nothing_waits_is_not_called_busy(self):
         """The user interrupted a turn that a message had started: no turn-end hook ran, so no waiter came back."""
