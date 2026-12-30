@@ -10,7 +10,8 @@ the private desktop on a new machine.
 
 Two placements:
   * BackgroundDesktop -- a new desktop on WinSta0 that is never shown. It is created WITHOUT the DESKTOP_SWITCHDESKTOP
-    right, and nothing here can switch to it. What a program starts from there stays there too.
+    right, and nothing here can switch to it. A program started there passes the desktop on to the programs it starts
+    itself; one that asks an already running program to start something (a store client, say) does not.
   * CurrentDesktop -- the user's own desktop, starting windows with SW_SHOWNOACTIVATE. That is a request at startup, not a
     guarantee: a game may still activate itself later. Agree that with the user.
 
@@ -19,9 +20,11 @@ so it needs no package.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -37,6 +40,7 @@ STARTF_USESHOWWINDOW = 0x1
 CREATE_NO_WINDOW = 0x08000000
 PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE = 0x1, 0x1000, 0x100000
 STARTF_USESTDHANDLES = 0x100
+EXTENDED_STARTUPINFO_PRESENT = 0x80000
 NAME_PREFIX = "ModdingHarness_"
 #: Windows gives a program on a private desktop visible windows of its own (measured 2026-12-30, Windows 11). They are not
 #: the program's: a close request sent to one of them is lost, and "the only window" is not the only one.
@@ -45,7 +49,12 @@ _EPOCH_1601 = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
 
 
 class LaunchIdentityError(OSError):
-    """CreateProcess succeeded, but the launched identity or placement could not be recorded."""
+    """CreateProcess succeeded, but the launched identity or placement could not be recorded. The program may be running:
+    `record` names it ("pid", and what else is known), so the caller can end it."""
+
+    def __init__(self, message, record=None):
+        super().__init__(message)
+        self.record = record or {}
 
 
 def _api():
@@ -66,7 +75,6 @@ def _api():
         (kernel32, "TerminateProcess"): (w.BOOL, [w.HANDLE, ctypes.c_uint]),
         (kernel32, "GetProcessTimes"): (w.BOOL, [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4),
         (kernel32, "GetCurrentThreadId"): (w.DWORD, []),
-        (kernel32, "SetHandleInformation"): (w.BOOL, [w.HANDLE, w.DWORD, w.DWORD]),
         (kernel32, "WaitForSingleObject"): (w.DWORD, [w.HANDLE, w.DWORD]),
         (kernel32, "GetExitCodeProcess"): (w.BOOL, [w.HANDLE, ctypes.POINTER(w.DWORD)]),
     }
@@ -237,9 +245,9 @@ EXIT_SETTLE_SECONDS = 5
 def terminate_verified(pid, start_time: str) -> str:
     """Terminate one owned process, re-checking its creation time on the OPENED handle first (PID reuse).
 
-    Returns "terminated", or "exited" when the recorded process ended by itself first. Stopping a parent SteamVR web
-    helper makes its Chromium children exit on their own, so this is the normal case during cleanup (measured in the
-    Souls lifecycle repair, 2026-11-09): such a child is already gone when it is opened (ERROR_INVALID_PARAMETER),
+    Returns "terminated", or "exited" when the recorded process ended by itself first. Stopping a parent makes some
+    children exit on their own (measured with a store client's web helpers, 2026-11-09), so this is the normal case
+    during cleanup: such a child is already gone when it is opened (ERROR_INVALID_PARAMETER),
     or it is running down, when TerminateProcess fails with ERROR_ACCESS_DENIED until its handle signals. Either
     failure is excused only when the exit is proved: a complete process snapshot without the PID, or this handle
     signalling within EXIT_SETTLE_SECONDS. A live process keeps its original error."""
@@ -247,8 +255,8 @@ def terminate_verified(pid, start_time: str) -> str:
     access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
     handle = kernel32.OpenProcess(access | SYNCHRONIZE, False, int(pid))
     if not handle and ctypes.get_last_error() == 5:
-        # A process whose access rules grant TERMINATE but not SYNCHRONIZE (4.1 review): open it without the wait
-        # right, as before 4.1. Its settle wait then fails and the original error stands; nothing is excused.
+        # A process whose access rules grant TERMINATE but not SYNCHRONIZE: open it without the wait
+        # right. Its settle wait then fails and the original error stands; nothing is excused.
         handle = kernel32.OpenProcess(access, False, int(pid))
     if not handle:
         error = ctypes.get_last_error()
@@ -293,9 +301,53 @@ def _window_owners(handle, wanted) -> list:
     return sorted(found)
 
 
+@contextlib.contextmanager
+def _streams(output):
+    """(empty input, copy of `output`) as inheritable handles of their own, so the caller's file is left as it was."""
+    import msvcrt
+    _, kernel32, w = _api()
+    duplicate, me = kernel32.DuplicateHandle, kernel32.GetCurrentProcess
+    me.restype = w.HANDLE
+    duplicate.restype = w.BOOL
+    duplicate.argtypes = [w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD]
+    copies = []
+    with open(os.devnull, "rb") as nothing:
+        try:
+            for file in (nothing, output):
+                copy = w.HANDLE()
+                _check(duplicate(me(), msvcrt.get_osfhandle(file.fileno()), me(), ctypes.byref(copy), 0, True, 2))
+                copies.append(copy.value)
+            yield tuple(copies)
+        finally:
+            for copy in copies:
+                kernel32.CloseHandle(copy)
+
+
+@contextlib.contextmanager
+def _handle_list(handles):
+    """A process attribute list naming the only handles a new program inherits (PROC_THREAD_ATTRIBUTE_HANDLE_LIST)."""
+    _, kernel32, w = _api()
+    prepare, update = kernel32.InitializeProcThreadAttributeList, kernel32.UpdateProcThreadAttribute
+    prepare.argtypes, prepare.restype = [ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.c_size_t)], w.BOOL
+    update.argtypes = [ctypes.c_void_p, w.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                       ctypes.c_void_p]
+    update.restype = w.BOOL
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    size = ctypes.c_size_t()
+    prepare(None, 1, 0, ctypes.byref(size))             # reports the size it needs by failing
+    space = ctypes.create_string_buffer(size.value)
+    _check(prepare(space, 1, 0, ctypes.byref(size)))
+    try:
+        values = (w.HANDLE * len(handles))(*handles)    # must outlive the CreateProcess call
+        _check(update(space, 0, 0x20002, values, ctypes.sizeof(values), None, None))
+        yield ctypes.addressof(space)
+    finally:
+        kernel32.DeleteProcThreadAttributeList(space)
+
+
 def program_windows(pid, desktop=None) -> list:
-    """The visible top-level windows of `pid` as {"hwnd", "class"}, without those Windows itself adds. On `desktop` (a
-    BackgroundDesktop's handle), else on the calling thread's own desktop."""
+    """The visible top-level windows of `pid` as {"hwnd", "class"}, without those Windows itself adds, on the desktop the
+    CALLER runs on. From outside a private desktop use BackgroundDesktop.windows()."""
     user32, kernel32, w = _api()
     found = []
     proto = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
@@ -323,9 +375,11 @@ def program_windows(pid, desktop=None) -> list:
 
 class BackgroundDesktop:
     show_window = 0           # SW_HIDE; the private desktop is never displayed
+    prefix = NAME_PREFIX      # a toolkit may set its own in a subclass
 
-    def __init__(self, name=None, prefix=NAME_PREFIX):
+    def __init__(self, name=None, prefix=None):
         user32, _, _ = _api()
+        prefix = self.prefix if prefix is None else prefix
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*_", prefix):
             raise ValueError("a desktop name prefix like 'Name_' is required, got {!r}".format(prefix))
         self.name = name or (prefix + uuid.uuid4().hex)
@@ -336,7 +390,11 @@ class BackgroundDesktop:
         access = (DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU |
                   DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL)        # deliberately no DESKTOP_SWITCHDESKTOP
         self.handle = _check(user32.CreateDesktopW(self.name, None, None, 0, access, None))
-        self.verify()
+        try:
+            self.verify()
+        except BaseException:
+            self.close()
+            raise
 
     def verify(self):
         active = input_desktop()
@@ -344,8 +402,11 @@ class BackgroundDesktop:
             raise RuntimeError("the input desktop changed; refusing to start a headless process")
 
     def start(self, command, cwd, output=None):
-        """Start `command`; retain its process handle until close() to bind the launcher lifetime. `output`: an open file
-        that receives what it prints; it then reads nothing from standard input."""
+        """Start `command`; retain its process handle until close() to bind the launcher lifetime.
+
+        `output`: an open file that receives what the program prints. Its standard input is then empty, and it inherits
+        no other handle of the caller. Windows applies `show_window` to the program's first ShowWindow call, so a
+        program that calls it only once keeps its window hidden, and windows() does not list it."""
         from ctypes import wintypes as w
         self.verify()
         _, kernel32, _ = _api()
@@ -367,18 +428,23 @@ class BackgroundDesktop:
         desktop = ctypes.create_unicode_buffer("WinSta0\\" + self.name)
         si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW), lpDesktop=ctypes.cast(desktop, w.LPWSTR),
                           dwFlags=STARTF_USESHOWWINDOW, wShowWindow=self.show_window)
-        if output is not None:
-            import msvcrt
-            stream = w.HANDLE(msvcrt.get_osfhandle(output.fileno()))
-            _check(kernel32.SetHandleInformation(stream, 1, 1))                # HANDLE_FLAG_INHERIT
-            si.dwFlags |= STARTF_USESTDHANDLES
-            si.hStdOutput = si.hStdError = stream
         pi = PROCESS_INFORMATION()
         cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline([exe, *map(str, command[1:])]))
         create = kernel32.CreateProcessW
         create.restype = w.BOOL
-        _check(create(exe, cmdline, None, None, output is not None, CREATE_NO_WINDOW, None, str(cwd), ctypes.byref(si),
-                      ctypes.byref(pi)))
+        if output is None:
+            _check(create(exe, cmdline, None, None, False, CREATE_NO_WINDOW, None, str(cwd), ctypes.byref(si),
+                          ctypes.byref(pi)))
+        else:
+            class STARTUPINFOEXW(ctypes.Structure):
+                _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+            with _streams(output) as (nothing, stream), _handle_list([nothing, stream]) as attributes:
+                si.cb = ctypes.sizeof(STARTUPINFOEXW)
+                si.dwFlags |= STARTF_USESTDHANDLES
+                si.hStdInput, si.hStdOutput, si.hStdError = nothing, stream, stream
+                extended = STARTUPINFOEXW(si, attributes)
+                _check(create(exe, cmdline, None, None, True, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, None,
+                              str(cwd), ctypes.byref(extended), ctypes.byref(pi)))
         retained = False
         try:
             times = [w.FILETIME() for _ in range(4)]
@@ -389,7 +455,8 @@ class BackgroundDesktop:
             self._launch_handles[pi.dwProcessId] = (pi.hProcess, record)
             retained = True
         except Exception as exc:
-            raise LaunchIdentityError("a launcher was created but its identity is unreadable") from exc
+            raise LaunchIdentityError("a launcher was created but its identity is unreadable",
+                                      {"pid": pi.dwProcessId, "desktop": self.name, "executable": exe}) from exc
         finally:
             kernel32.CloseHandle(pi.hThread)
             if not retained:
@@ -397,21 +464,32 @@ class BackgroundDesktop:
         try:
             self.verify()
         except Exception as exc:
-            raise LaunchIdentityError("a launcher was created but its placement is unproved") from exc
+            raise LaunchIdentityError("a launcher was created but its placement is unproved", record) from exc
         return pi.dwProcessId, record
 
     def wait(self, pid, timeout):
-        """The exit code of a program started here, or None when it still runs after `timeout` seconds."""
+        """The exit code of a program started here, or None when it still runs after `timeout` seconds (0 or less: now)."""
         _, kernel32, w = _api()
         handle, _record = self._launch_handles[int(pid)]
-        status = kernel32.WaitForSingleObject(handle, int(timeout * 1000))
-        if status == 0x102:
-            return None
-        if status != 0:
-            raise ctypes.WinError(ctypes.get_last_error())
+        deadline = time.monotonic() + timeout
+        while True:                                     # short waits, so Ctrl+C is not held up
+            left = max(0.0, deadline - time.monotonic())
+            status = kernel32.WaitForSingleObject(handle, int(min(left, 0.25) * 1000))
+            if status == 0:
+                break
+            if status != 0x102:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not left:
+                return None
         code = w.DWORD()
         _check(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
         return code.value
+
+    def windows(self, pid) -> list:
+        """The visible windows of `pid` on this desktop, without those Windows itself adds (see program_windows)."""
+        if not self.handle:
+            raise RuntimeError("this desktop is closed; its windows can no longer be read")
+        return program_windows(pid, self.handle)
 
     def launch_lifetime(self, pid):
         """Bound a launched PID using its still-open CreateProcess handle, including after exit."""
@@ -511,7 +589,9 @@ def probe(output):
     output.parent.mkdir(parents=True, exist_ok=True)
     desktop = BackgroundDesktop()
     try:
-        pid, _ = desktop.start([sys.executable, str(Path(__file__).resolve()), "--probe-child", desktop.name,
+        # a virtual environment's python.exe starts a second process, which would own the window
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        pid, _ = desktop.start([python, str(Path(__file__).resolve()), "--probe-child", desktop.name,
                                 str(output)], Path(__file__).parent)
         deadline = time.monotonic() + 12
         while not output.exists():

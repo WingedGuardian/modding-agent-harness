@@ -95,9 +95,9 @@ on a PC use one ledger without any setup, `shared-claims.json` in `%LOCALAPPDATA
 (`~/.local/share/...` elsewhere); `machine-ledger.json` there, a conf file or `SHARED_CLAIMS_LEDGER` name another.
 
 `modding_harness/background_desktop.py` (Windows) starts a program on a private desktop, so a test's windows never appear in
-front of the user. What that program starts stays there too. It asks for no right to switch the shown desktop and sends no
-input. `boundary(pids)` says which processes own a window there and which on the user's desktop. `program_windows(pid)` names
-a program's own windows: on a private desktop Windows adds visible windows of its own to it, and a close request sent to one
+front of the user. Programs it starts itself stay there too. It asks for no right to switch the shown desktop and sends no
+input. `boundary(pids)` says which processes own a window there and which on the user's desktop. `windows(pid)` names a program's
+own windows: on a private desktop Windows adds visible windows of its own to it, and a close request sent to one
 of those is lost. Whether a given game runs unseen is for each toolkit to measure. `python -m
 modding_harness.background_desktop --probe FILE` proves the isolation on a machine with a disposable window.
 
