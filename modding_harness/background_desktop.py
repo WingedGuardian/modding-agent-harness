@@ -50,7 +50,7 @@ _EPOCH_1601 = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
 
 class LaunchIdentityError(OSError):
     """CreateProcess succeeded, but the launched identity or placement could not be recorded. The program may be running:
-    `record` names it ("pid", and what else is known), so the caller can end it."""
+    `record` names it: its "pid", and its "start_time" (which terminate_verified needs) when that could be read."""
 
     def __init__(self, message, record=None):
         super().__init__(message)
@@ -587,6 +587,7 @@ def probe(output):
     if output.exists():
         raise ValueError("refusing to overwrite probe evidence: {}".format(output))
     output.parent.mkdir(parents=True, exist_ok=True)
+    checked = output.with_name(output.name + ".checked")        # tells the window that it may go
     desktop = BackgroundDesktop()
     try:
         # a virtual environment's python.exe starts a second process, which would own the window
@@ -599,6 +600,7 @@ def probe(output):
                 raise TimeoutError("the probe did not report its isolated window")
             time.sleep(0.05)
         boundary = desktop.boundary([pid])
+        checked.touch()
         if pid not in boundary["private_window_pids"] or not boundary["isolated"]:
             raise RuntimeError("the probe window was not isolated: {}".format(boundary))
         deadline = time.monotonic() + 15
@@ -616,6 +618,7 @@ def probe(output):
         return evidence
     finally:
         desktop.close()
+        checked.unlink(missing_ok=True)
 
 
 def probe_child(expected, output):
@@ -633,7 +636,9 @@ def probe_child(expected, output):
                                         "input_desktop_after": input_desktop(),
                                         "window_created_on_private_desktop": True}, indent=2) + "\n",
                             encoding="utf-8")
-    time.sleep(2)
+    checked, deadline = Path(output + ".checked"), time.monotonic() + 20
+    while not checked.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
     window.destroy()
 
 

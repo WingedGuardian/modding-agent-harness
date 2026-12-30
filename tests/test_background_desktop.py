@@ -1,10 +1,13 @@
 """Programs started on a private desktop stay there, and never reach the user's. Real Windows calls, a stand-in window."""
 import ctypes
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import venv
 from pathlib import Path
 from unittest import mock
 
@@ -163,8 +166,13 @@ class BackgroundDesktopTests(unittest.TestCase):
             self.desktop.windows(os.getpid())
 
     def test_the_probe_proves_isolation_also_from_a_virtual_environment(self):
-        evidence = bd.probe(Path(self.tmp.name) / "probe.json")
-        self.assertTrue(evidence["boundary_while_window_alive"]["isolated"])
+        venv.create(Path(self.tmp.name) / "venv", with_pip=False)
+        output = Path(self.tmp.name) / "probe.json"
+        run = subprocess.run([Path(self.tmp.name) / "venv/Scripts/python.exe", "-B", bd.__file__, "--probe", output],
+                             capture_output=True, text=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(json.loads(output.read_text())["boundary_while_window_alive"]["isolated"])
+        self.assertEqual([p.name for p in Path(self.tmp.name).glob("probe*")], ["probe.json"])
 
     def test_a_name_without_the_callers_prefix_is_refused(self):
         for name in ("Default", "HarnessTest_", "HarnessTest_a\\b"):
