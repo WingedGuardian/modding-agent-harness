@@ -112,6 +112,35 @@ def publish_new(candidate, target):
     sync_dir(target.parent)
 
 
+def replace(part, target, aside):
+    """Put PART in the place of TARGET. Windows refuses that while a program has TARGET open, as an open agent session has
+    the hook script it runs. Such a file is moved into the folder ASIDE (same drive), where the program goes on reading
+    it, and PART takes its place; when that fails the old file is put back. One that cannot even be moved stays, and so
+    does a read-only one: Windows would let it be moved, but its protection is not this function's to lift."""
+    part, target, aside = Path(part), Path(target), Path(aside)
+    try:
+        os.replace(part, target)
+    except PermissionError:
+        if os.name != "nt" or not target.is_file() or not target.stat().st_mode & 0o222:
+            raise
+        aside.mkdir(parents=True, exist_ok=True)
+        old = aside / "{}-{}".format(uuid.uuid4().hex, target.name)
+        os.rename(target, old)
+        try:
+            os.rename(part, target)
+        except BaseException as error:
+            for wait in (0.1, 0.5, 2.0, None):              # a scanner may hold the moved file for a moment
+                try:
+                    os.rename(old, target)
+                    break
+                except OSError:
+                    if wait is None:
+                        raise OSError("{} is missing now; its old content is {}".format(target, old)) from error
+                    time.sleep(wait)
+            raise
+    sync_dir(target.parent)
+
+
 def atomic_json(path, data):
     import json
     path = Path(path)

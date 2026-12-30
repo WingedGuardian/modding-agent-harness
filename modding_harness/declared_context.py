@@ -94,7 +94,7 @@ def _digest(path):
     after = _regular(path)
     if (after is None or not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
-        raise DeclaredConflict(f"changed while being checked: {path}")
+        raise DeclaredRetry(f"changed while being checked: {path}")
     return value
 
 
@@ -278,13 +278,13 @@ class DeclaredFiles:
                     self._reset(index, path, original_sha, report)
                 else:
                     self._restore_one(index, path, original_sha, published.get(row["path"], "unsealed"), report)
-            except DeclaredConflict as exc:            # a deliberate refusal: final, the live file is kept
-                report["kept"][str(path)] = str(exc)
-            except OSError as exc:                     # a sharing violation, a full disk: retryable, nothing final
+            except (OSError, DeclaredRetry) as exc:    # a sharing violation, a full disk, a write just now: not final
                 if give_up:
                     report["kept"][str(path)] = "given up by the user after: {}".format(exc)
                 else:
                     retry[str(path)] = str(exc)
+            except DeclaredConflict as exc:            # a deliberate refusal: final, the live file is kept
+                report["kept"][str(path)] = str(exc)
         if retry:
             # Not recorded as restored (4.5.0 review B5): the turn stays held and the hold on game files stays on
             # until a later restore finishes; files already put back read as unchanged then.

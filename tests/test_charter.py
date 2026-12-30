@@ -195,7 +195,7 @@ class CharterTests(unittest.TestCase):
                 done = run_cli(args, event("s1"), folder)
                 self.assertEqual(done.returncode, 0, (args, done.stderr))
             done = run_cli(["prompt", "--workspace", folder], prompt("s9", "hello"), folder)
-            self.assertEqual((done.returncode, done.stdout), (0, b""))
+            self.assertEqual((done.returncode, done.stdout[:8]), (0, b"REQUIRED"))
             self.assertTrue(charter.path_for(folder, "s9").exists())
 
     def test_a_closed_stdout_still_exits_zero(self):
@@ -229,6 +229,46 @@ class OpusReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             charter.capture_origin(b'{"session_id": "s1", "prompt": "hi"}', folder)
             self.assertEqual((Path(folder) / charter.DIR / ".gitignore").read_bytes(), b"*\n")
+
+
+class MailboxNoticeTests(unittest.TestCase):
+    """The per-prompt hook also says when this session has unread agent-mailbox messages (modding_harness.mailbox)."""
+
+    def setUp(self):
+        from modding_harness import mailbox, processes
+        self.mailbox = mailbox
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"MODDING_HARNESS_MAILBOX_DIR": str(Path(self._tmp.name) / "mb")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        box = mailbox.Mailbox()
+        host = processes.process_identity(os.getpid())
+        patcher = mock.patch.object(processes, "host_process", return_value=host)      # the hook's own host program
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.me = box.join("claude-skyrim", host="claude", project="w", host_process=host)
+        self.other = box.join("codex-souls", host="codex", project="w")
+        self.addCleanup(self.me.close)
+        self.addCleanup(self.other.close)
+
+    def test_the_prompt_output_names_unread_mail_for_this_session(self):
+        self.other.send("claude-skyrim", "build done")
+        with tempfile.TemporaryDirectory() as folder:
+            text = charter.prompt(prompt("s1", "hello"), folder)
+        self.assertIn("MAILBOX: 1 unread message for you (claude-skyrim) from codex-souls", text)
+
+    def test_no_mail_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertNotIn("MAILBOX", charter.prompt(prompt("s1", "hello"), folder))
+
+    def test_a_failing_mailbox_never_fails_the_prompt(self):
+        self.other.send("claude-skyrim", "build done")
+        with mock.patch.object(self.mailbox.Mailbox, "notice", side_effect=RuntimeError("boom")):
+            with tempfile.TemporaryDirectory() as folder:
+                text = charter.prompt(prompt("s1", "hello"), folder)
+        self.assertNotIn("MAILBOX", text)
+        self.assertIn("REQUIRED", text)                 # and the ledger's line still comes
 
 
 if __name__ == "__main__":

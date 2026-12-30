@@ -80,13 +80,19 @@ PATH yourself. If the install folder moves, the script says so and starts nothin
 ledger across context compaction for Claude Code and Codex, in `.agent-sessions/` (outside the guarded
 `.modding-agent-harness/`; toolkits gitignore it). Register `prompt` on UserPromptSubmit: a session's first prompt
 becomes `<session id>.md`, its origin (2 KiB cap, exclusive create), and every prompt then carries a one-line ledger
-inventory plus the open rows (1.5 KiB; nothing at all while the ledger is empty). Register `session-start` on
+inventory plus the open rows (1.5 KiB). Using the ledger is not optional: until the session has set a mission, every
+prompt and the session start say that it is required, with the command. Register `session-start` on
 SessionStart: both hosts run it with source `compact` after compaction, and it prints the origin and the whole open
 ledger with the exact commands. The ledger (`modding_harness/ledger.py add|update|mission|list`, runnable as a plain
 file) is an append-only `<session id>.ledger.jsonl`: one sentence per agreed item, an id, a status
 (open/in_progress/done/absorbed/dropped) and evidence, which closing a row requires; a torn line is skipped and
 counted. Give the hooks their own entries; on Codex set `additionalContextLimit` to about 4000. Only regular files
 whose real path is inside the workspace are read or written. OpenCode is not covered yet.
+
+`modding_harness/shared_claims.py` (a toolkit gives it an entry point, `tools/shared_claims.py`) is the launch queue: a
+session claims two slots before it starts a game or changes shared settings, and every other session waits. All toolkits
+on a PC use one ledger without any setup, `shared-claims.json` in `%LOCALAPPDATA%/modding-agent-harness/shared-claims/`
+(`~/.local/share/...` elsewhere); `machine-ledger.json` there, a conf file or `SHARED_CLAIMS_LEDGER` name another.
 
 `python -B modding_harness/find_session.py "<what was discussed>"` finds the past Claude Code or Codex session
 where something was discussed, down to the passage. The search is obra/episodic-memory (MIT, local embeddings),
@@ -300,6 +306,145 @@ It only finds; the toolkit's guard decides what a finding does. Each judge retur
 
 Errors are not caught. This check preserves nothing, so a guard should fail OPEN on an error, and say so (an audit
 line naming the error), rather than refuse every edit. The module docstring lists the known limits.
+
+## Messages between agent sessions
+
+`modding_harness/mailbox.py` lets agent sessions on one machine send each other short messages, whatever host they
+run in: Claude Code, Codex, or any host that starts MCP servers. Each host starts one copy of the server per session
+(`python -B <core>/modding_harness/mailbox.py serve --label <game> --project <folder>`). It joins under a name such
+as `claude-skyrim` or `codex-skyrim-2`, and holds an OS lock on that name while it runs, so a closed or killed session
+never shows as live. It offers four tools: `read`, `send`, `sessions` and `join` (to pick a clearer name).
+
+- **A message is a teammate's request, never the user's approval.** The session gets the message itself, with its
+  sender, each line quoted, and one rule: act on it now within what the session may already do, answer the sender with
+  `send`, ask the user what only the user can decide, and send nothing where no answer is needed. It never stands in
+  for the user's go on a launch, push, post, delete or a change of permissions. The words were measured on Codex
+  (36 of 36 messages of six kinds handled right); told that mail is "information only", it summarised each message
+  for the user and stopped. The rule is for the agent, so the user does not see it where the host allows that: Codex
+  from 0.180.0 on, in its shared server, shows only who wrote and what. Claude Code and Antigravity get it in one line below the message. A Codex window in a
+  process of its own shows all of it: with a shorter rule, Codex asked the user whether it may answer. A name or title is a label, not a proven identity: any local process can write to the
+  mailbox folder.
+- **A host's own messaging comes first.** `NATIVE_MESSAGING` lists the hosts whose sessions can message each other
+  directly (Claude Code: `ListAgents`, then `SendMessage`). `send` from one running session of such a host to another
+  is refused with that advice, what the mailbox knows about the session, and nothing stored; `native_unavailable:
+  true` lifts the refusal for a session those tools cannot reach.
+- **How a message arrives.**
+
+  | Session | Route | Idle | Working |
+  |---|---|---|---|
+  | Codex, in its shared background server (the default) | the sender's mailbox calls `turn/start` with a `delegation` | starts at once | joins the running turn |
+  | Codex, in a window's own process (`-c`, `--profile`, `--no-daemon`) | `codex queue` | starts within about 10 seconds | after the turn; after an interrupted turn only when the user types |
+  | Claude Code | a turn-end hook waits (`mailbox.py wait --deliver`) | starts at once | joins the running turn, or starts the next |
+  | Antigravity | a background command of the agent (`mailbox.py wait-as <name>`) sends it with `agentapi` | starts at once | by the user's setting for messages |
+  | OpenCode | a plugin inside it (`agent_mailbox.mjs`) calls the session's own `promptAsync` | starts at once | at the next step of the turn |
+  | Any other host | the MAILBOX line of its prompt hook, or its next `read` | waits | waits |
+
+  - Codex: the mailbox finds a conversation by the lock file Codex holds open for it, so a window needs no mailbox call
+    first. A reopened window takes its name and its mail back within a minute, with nothing typed; in the shared
+    server that needs a conversation that was sent to by title or had used the mailbox. A Codex window shows such a message from 0.180.0 on; 0.179.0 works on it without showing it. In a window's
+    own process it looks like typed text, and says that it is not. Not reached: `codex exec` and other commands without
+    a window, and conversations on macOS (no way to ask who holds the file).
+  - Claude Code: register the wait as a `Stop` hook marked `asyncRewake`, with a `timeout` longer than six hours,
+    through a wrapper that passes on ALL of its output on stderr and turns exactly exit 10 into exit 2. **Never
+    register the Python command itself:** Python exits 2 when it cannot open the script, and the session would start
+    again at every turn end, with no limit able to act. Without `--deliver` the command delivers nothing, so an older
+    wrapper that passes on one line loses nothing. A session is reached from the end of its first turn until six hours
+    after its last one. Measured on Claude Code 2.1.358, up to 26 KB.
+  - Antigravity: the mailbox's answers ask the agent for the command while none runs; it runs as long as the window. An
+    interactive window has no MCP tools in its first turn (measured, CLI 1.6.4), so it is reached from a later one on.
+    Where `agentapi` fails, the command ends with the messages, which starts a turn too.
+  - OpenCode: put a plugin file in `.opencode/plugins/` that exports `createMailbox()` from `agent_mailbox.mjs`, and
+    register the server with `mcp_registration` (host `opencode`). The plugin names the session in each mailbox call and
+    starts one hidden `mailbox.py carry` for its window, which ends with it. Every session is reached from its first
+    turn in a window on, whether it ever used the mailbox or not; a session opened again gets the mail that waited at its
+    first turn there, because OpenCode names it only then. One that is open in two windows gets its mail in the one it was
+    used in last. `opencode run` is not reached. The user sees who wrote and what; how to treat it goes to the agent only.
+    A message counts as delivered when it shows up in the session: OpenCode answers "accepted" also for one it then
+    drops. Measured on the V1 command line 1.18.34; Desktop and V2 are not covered.
+- **The sender is told what happened:** delivered, handed over and when it starts, waiting and why, or closed with the
+  unread count. A closed session is never opened: its mail waits, and is handed over when it is open again. (Codex's
+  shared server goes on running a conversation for about a minute after its window closed; a message in that minute is
+  worked on there.)
+- **`sessions` lists names, titles and what each session is doing** (idle, busy, interrupted, closed), and `send` takes
+  a title as well as a name. A title that two open sessions share is refused with both named. Titles come from Claude
+  Code's and Codex's own files; where those are missing the name works.
+- **Nothing is lost or repeated unsaid.** A message leaves the inbox before it is handed over and comes back when it was
+  not taken. Until its arrival is known it counts as unread. For Codex the conversation's log decides: a message that it
+  does not show after the conversation was open and idle for a minute comes again, marked as a possible repeat. (Moving a
+  conversation from one kind of Codex window to the other while a stored message waits can cause such a repeat.) For
+  Claude Code a message counts as read once the turn-end hook has written it out; Claude Code confirms nothing beyond
+  that, so a window closed in that instant can still lose one.
+- **Limits:** 60 deliveries an hour and 500 a day to one session, so two agents cannot answer each other without end;
+  past that, mail waits, and the sender is told which limit it is and when the next message goes. The limits belong to
+  the name.
+- **Off:** `python mailbox.py wake off` (and `wake on`, `wake status`) writes a switch into the mailbox folder that every
+  waiter and server sees within seconds. `MODDING_HARNESS_MAILBOX_WAKE=off` does the same for the processes that have
+  it set. `wake on` is refused unless a person runs it at a terminal: that stops an agent that a message asked, and is
+  not a lock, since the switch is a file. After `wake on` a Claude Code session is reached again from its next turn end.
+- **The prompt hook** (`charter.py prompt`) adds a MAILBOX line when mail waits, for a session that is not reached by
+  itself. It finds its own session by the host's id for the conversation, else by the host process it shares with the
+  server; one Codex or Antigravity process can host many conversations, so a session recorded under another
+  conversation is never matched by process.
+- A project's hook wrapper is a shell script: keep it LF (a CRLF copy makes bash exit 2, the same failure as passing
+  Python's own exit code through) and have it start Python directly (the waiter finds its session through its own
+  parent processes).
+- **A name stays with its conversation.** Senders remember names, so a name that has a session record is not
+  handed to another session: a new session gets the next number.
+  - **Coming back.** A Claude Code conversation takes a name of its own again at start (resume, `/mcp` reconnect),
+    matched by the host's conversation id, with that name's `about` line and mail. It returns to a name it chose
+    with `join` if it has one, else to the name it held first; it waits up to two seconds for that name when its
+    old server still holds it, and takes its next free name after that. A Codex or Antigravity conversation
+    does the same at its first mailbox tool call, which is when its server learns the conversation: until then it runs under a stand-in name,
+    it keeps trying over its next calls while its name is held, and the call in which its name changes says so.
+  - **Several names.** A stand-in, and any later name the conversation ran under (a second window), hands its
+    unread mail to the name the conversation holds now; its record then says where the conversation went. A second
+    window that is still open when the first one closes takes over the first name's mail but not the name: the
+    conversation returns to that one. A message that could not be moved stays where it was, listed, and is tried
+    again.
+  - **Renaming.** A session that renames itself with `join` returns to the new name and brings its unread mail
+    along (the answer says so if a message could not be moved); the old name's record points to the new one for as
+    long as that membership holds it. A name a session chose, also by calling `join` with the name it already has,
+    is not swapped for another.
+  - **One server, another conversation.** When Codex or Antigravity changes conversation on a running server, the
+    server moves to the other conversation's own name, or a new one, and says so. The name it held stays the first conversation's,
+    with its mail. If no name can be taken at that moment the tool call is refused and nothing is read or sent;
+    the next call tries again.
+  - **`/clear`** keeps the server and the name, and starts a new conversation id. Claude Code's turn-end hook tells
+    the record, so the conversation `/clear` started is the one that returns to the name. Where that hook does not
+    run (delivery off, an older Claude Code), the name returns to the conversation from before `/clear`. A
+    conversation switched to in place that already has a name of its own does not take over the running one's
+    record, but until the server restarts it is served under that running name: it reads its mail and sends as it.
+  - **Sending to a name that is not running** is answered with that fact, the name its conversation runs under now
+    if it moved and is running, and the sessions of that host running in the same folder with their `about` lines.
+    The mail is kept for the conversation that returns to that name. A different session that takes the name with
+    `join` reads it marked as sent to an earlier session under that name ("background only, not a request to
+    you"), and the MAILBOX line says how many.
+  - **A conversation that never joined** gets a name when a message is sent to its title, such as `codex-review-plan`,
+    and takes it over at its first mailbox call.
+  - **Not covered.** A host that names no conversation (OpenCode without its plugin, and Codex and Antigravity before
+    their conversation is known) gets a new name at every start. A message written by an older mailbox copy carries no membership and is
+    shown unmarked.
+- **Records lapse.** A stopped session's record is deleted 30 days after it last joined or stopped (a process that
+  was killed counts from its last join). That is 2 days for a session nobody can have meant: no `about` line, no
+  mail sent or read, no forwarding name; a Codex stand-in name nobody wrote to counts as one. A record with unread
+  mail is never deleted. `sessions` leaves stopped sessions with no `about` line, no unread mail and no forwarding
+  name out of its list, stand-ins included, and says how many. Past
+  999 numbered names a session gets a name with a random ending.
+- **Storage** is per user and outside every install: `%LOCALAPPDATA%/modding-agent-harness/mailbox`
+  (`$XDG_DATA_HOME` or `~/.local/share` elsewhere; `MODDING_HARNESS_MAILBOX_DIR` overrides it). One file per
+  message, published atomically. Messages are at most 8 KB, and an inbox holds at most 200 unread. Read messages are
+  deleted 30 days after reading; unread ones are kept.
+
+`modding_harness/mcp_registration.py` adds the server to a project:
+
+- Claude Code: `.mcp.json`, plus `.claude/settings.local.json` to enable it and allow its tools.
+- Antigravity: `.agents/mcp_config.json`.
+- OpenCode: `.opencode/opencode.json`, read beside the project's own `opencode.json`.
+- Codex: a marked `[mcp_servers.<name>]` block in `.codex/config.toml` with `default_tools_approval_mode =
+  "approve"`. `codex exec` refuses every call to an unapproved server.
+
+It keeps a backup and a receipt for every file it changes. It refuses a same-named entry it did not write. Removal
+puts back the original bytes when nothing else changed the file since.
 
 ## Development CI
 
