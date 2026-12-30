@@ -160,6 +160,14 @@ class BackgroundDesktopTests(unittest.TestCase):
         self.assertTrue(bd.process_alive(record["pid"], record["start_time"]))
         self._end(record["pid"], record)
 
+    def test_a_thread_list_that_breaks_off_is_an_error_not_a_short_list(self):
+        self.assertTrue(bd.process_thread_ids(os.getpid()))
+        real = ctypes.get_last_error
+        with mock.patch.object(bd.ctypes, "get_last_error", lambda: 5 if real() == 18 else real()):
+            with self.assertRaises(OSError):
+                bd.process_thread_ids(os.getpid())
+            self.assertFalse(self.desktop.process_on_desktop(os.getpid(), allow_ancestry_only=True))
+
     def test_windows_of_a_closed_desktop_are_unknown_not_absent(self):
         self.desktop.close()
         with self.assertRaises(RuntimeError):

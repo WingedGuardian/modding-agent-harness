@@ -136,6 +136,8 @@ def process_thread_ids(pid) -> list:
             if entry.th32OwnerProcessID == int(pid):
                 tids.append(entry.th32ThreadID)
             ok = kernel32.Thread32Next(snap, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:   # ERROR_NO_MORE_FILES is the only complete list
+            raise ctypes.WinError(ctypes.get_last_error())
         return tids
     finally:
         kernel32.CloseHandle(snap)
