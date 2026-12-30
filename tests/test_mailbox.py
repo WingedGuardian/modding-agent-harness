@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -711,6 +712,13 @@ class Claiming(StoreCase):
         self.assertEqual([first.count("> {}x".format(n)) for n in range(4)], [1, 1, 0, 0])
         second = self.claim()
         self.assertEqual([second.count("> {}x".format(n)) for n in range(4)], [0, 0, 1, 1])
+
+    def test_messages_sent_in_one_tick_of_the_clock_arrive_in_the_order_they_were_sent(self):
+        """Windows' clock can stand still for 16 ms (Python before 3.13), and a file name decides the order."""
+        with mock.patch.object(mailbox.time, "time_ns", return_value=time.time_ns()):
+            for n in range(20):
+                self.alice.send("codex-souls", "message {:02d}".format(n))
+        self.assertEqual(re.findall(r"> message (\d\d)", self.claim()), ["{:02d}".format(n) for n in range(20)])
 
     def test_a_batch_fits_on_a_windows_command_line_whatever_is_in_it(self):
         """`codex queue` and `agentapi` get it there: 32,767 characters, and quoting doubles every quotation mark."""

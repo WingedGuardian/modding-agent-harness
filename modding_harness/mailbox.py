@@ -276,6 +276,7 @@ def frame(messages, name, token=None, holder=None) -> str:
 class Mailbox:
     def __init__(self, base=None):
         self.base = Path(base) if base is not None else home()
+        self._last_sent_ns = 0
 
     def _dir(self, *parts) -> Path:
         path = self.base.joinpath(*parts)
@@ -709,7 +710,10 @@ class Mailbox:
         if self.unread(to) >= MAX_UNREAD:
             raise Refused("{} already has {} unread messages; wait until it reads them".format(to, MAX_UNREAD))
         inbox = self._dir("inbox", to)
-        stamp = "{:020d}-{}".format(time.time_ns(), uuid.uuid4().hex[:12])
+        # The name decides the order. Windows' clock can stand still for 16 ms: a message sent after another one from
+        # here always gets the later time.
+        self._last_sent_ns = max(time.time_ns(), self._last_sent_ns + 1)
+        stamp = "{:020d}-{}".format(self._last_sent_ns, uuid.uuid4().hex[:12])
         sender_rec = self.record(sender) or {}
         token = to_rec.get("token")
         codex = to_rec.get("host") == "codex"
