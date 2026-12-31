@@ -311,6 +311,28 @@ class Codex(Base):
         self.remove("codex")
         self.assertEqual((self.root / ".codex/config.toml").read_bytes(), original)
 
+    def test_a_setting_the_user_added_to_the_server_stops_the_removal(self):
+        """Without its header the setting would land in the table above, or a sub-table would be a server without a command."""
+        (self.root / ".codex").mkdir()
+        path = self.root / ".codex/config.toml"
+        for added in ('env = { TOKEN = "t" }\n', '\n# mine\nstartup_timeout_sec = 20\n',
+                      '\n[mcp_servers.agent-mailbox.env]\nTOKEN = "t"\n'):
+            with self.subTest(added=added):
+                path.write_text("[features]\nx = true\n", encoding="utf-8")
+                self.add("codex")
+                path.write_text(path.read_text(encoding="utf-8") + added, encoding="utf-8")
+                before = path.read_bytes()
+                with self.assertRaises(reg.Refused):
+                    self.remove("codex")
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_a_table_the_user_added_after_the_server_does_not_stop_the_removal(self):
+        self.add("codex")
+        path = self.root / ".codex/config.toml"
+        path.write_text(path.read_text(encoding="utf-8") + "\n# mine\n[features]\nx = true\n", encoding="utf-8")
+        self.remove("codex")
+        self.assertEqual(path.read_text(encoding="utf-8").strip(), "# mine\n[features]\nx = true")
+
     def test_removal_after_other_edits_takes_out_only_the_block(self):
         self.add("codex")
         path = self.root / ".codex/config.toml"
