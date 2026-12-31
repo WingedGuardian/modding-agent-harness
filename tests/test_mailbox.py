@@ -91,6 +91,61 @@ class JoinAndSessions(StoreCase):
         self.join("claude-skyrim")
 
 
+@unittest.skipUnless(os.name == "nt", "only Windows refuses a file that is open or being replaced")
+class ABusyFile(StoreCase):
+    """Another session has the file open, or replaces it, at that very moment."""
+
+    @contextlib.contextmanager
+    def busy(self, target, name, times):
+        real, left = getattr(target, name, open), [times]
+
+        def refused(*args, **kw):
+            if left[0] and "sessions" in str(args[1] if name == "replace" else args[0]):
+                left[0] -= 1
+                raise PermissionError(13, "in use")
+            return real(*args, **kw)
+        with mock.patch.object(target, name, refused, create=True):
+            yield left
+
+    def test_a_record_that_is_being_replaced_is_read_a_moment_later(self):
+        self.join("bob")
+        with self.busy(mailbox, "open", 3) as left:
+            self.assertEqual(self.box.record("bob")["host"], "claude")
+        self.assertEqual(left, [0])
+
+    def test_a_record_someone_reads_is_replaced_a_moment_later(self):
+        with self.busy(os, "replace", 3) as left:
+            self.join("bob")
+        self.assertEqual((left, self.box.record("bob")["host"]), ([0], "claude"))
+
+    def test_a_file_that_stays_busy_does_not_hold_the_session_up(self):
+        self.join("bob")
+        began = time.monotonic()
+        with self.busy(mailbox, "open", 10 ** 6):
+            self.assertIsNone(self.box.record("bob"))
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_reading_and_replacing_at_once_loses_nothing(self):
+        path, end, wrong = Path(self._tmp.name) / "race.json", time.monotonic() + 2, []
+        mailbox._write_json(path, {"n": 0})
+
+        def write():
+            while time.monotonic() < end:
+                try:
+                    mailbox._write_json(path, {"n": 1})
+                except OSError as exc:
+                    wrong.append(repr(exc))
+                time.sleep(0.001)
+        thread = threading.Thread(target=write)
+        thread.start()
+        while time.monotonic() < end:
+            if mailbox._read_json(path) is None:
+                wrong.append("not read")
+            time.sleep(0.001)
+        thread.join()
+        self.assertEqual(wrong, [])
+
+
 class MailIsATeammatesRequest(StoreCase):
     """2026-12-26: told that mail is "information only" and to "tell the user who sent what", Codex summarised each
     message to the user and stopped: it did nothing, answered nobody and asked nothing."""
