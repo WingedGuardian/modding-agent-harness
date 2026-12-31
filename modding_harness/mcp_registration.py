@@ -332,6 +332,13 @@ def _foreign(text: str, name) -> bool:
     return bool(header.search(text) or assign.search(text))
 
 
+def _user_added(before: bytes, after: bytes, name) -> bool:
+    """A setting of the user's follows in the same table, or the server has a table of theirs elsewhere."""
+    lines = (line.strip() for line in after.splitlines())
+    following = next((line for line in lines if line and not line.startswith(b"#")), b"[")
+    return not following.startswith(b"[") or _foreign((before + after).decode("utf-8", "replace"), name)
+
+
 def _inline_table(text: str) -> bool:
     return bool(re.search(r"^\s*mcp_servers\s*=", text, re.M))
 
@@ -365,7 +372,7 @@ def _codex_remove(root: Path, state: Path, name) -> list:
         return [str(root / CODEX_FILE)]
     nl = _newline(raw)
     found = _find_block(raw, name, nl)
-    if found is None or not _ours(found[2], name):
+    if found is None or not _ours(found[2], name) or _user_added(raw[:found[0]], raw[found[1]:], name):
         if found is not None or _foreign(raw.decode("utf-8", "replace"), name):
             raise Refused("the {} table in {} is not as this tool wrote it; not removed".format(name, CODEX_FILE))
         return []
