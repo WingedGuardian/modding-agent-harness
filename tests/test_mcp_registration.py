@@ -350,6 +350,21 @@ class Codex(Base):
 
 
 class Hosts(Base):
+    def test_an_equal_entry_the_user_already_had_is_not_removed(self):
+        for host, file in reg.ONE_FILE.items() | {("claude", ".mcp.json")}:
+            with self.subTest(host=host):
+                self.add(host)
+                path = self.root / file
+                theirs = path.read_bytes()
+                self.remove(host)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(theirs)
+                self.add(host)
+                self.assertNotIn(str(path), self.remove(host))
+                self.assertEqual(path.read_bytes(), theirs)
+                local = self.root / ".claude/settings.local.json"       # what this tool did add there still goes
+                self.assertFalse(host == "claude" and local.exists() and b"agent-mailbox" in local.read_bytes())
+
     def test_an_unknown_host_is_refused(self):
         with self.assertRaises(reg.Refused):
             reg.add(self.root, "notepad", "agent-mailbox", CMD, ARGS, self.state)
