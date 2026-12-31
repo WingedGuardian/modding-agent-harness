@@ -213,7 +213,9 @@ def _json_remove(root: Path, state: Path, agent, name, rel, entry) -> list:
     present = _servers(config, rel, agent).get(name)
     if present is None:
         return []
-    if not _same(present, entry) and not _wrote(state, agent, name, rel, present):
+    if not _wrote(state, agent, name, rel, present):
+        if _same(present, entry):
+            return []                                       # the user had the same entry before: `add` wrote nothing
         raise Refused("the {} entry in {} is not the one this tool wrote; not removed".format(name, rel))
     if not _restore(root, state, agent, name, rel):
         del config[_key(agent)][name]
