@@ -86,7 +86,7 @@ class ContractTests(unittest.TestCase):
                  ("full", "max-parallel: 8", "max-parallel: 0"),
                  ("full", "'3.10', '3.11', '3.12', '3.13'", "'3.13'"),
                  ("full", "ubuntu-latest, windows-latest", "ubuntu-latest"),
-                 ("full", "    timeout-minutes: 10", "    timeout-minutes: 999"),
+                 ("full", "    timeout-minutes: 20", "    timeout-minutes: 999"),
                  ("full", "    if: ${{ always() }}", "    if: ${{ success() }}")]
         for which, old, new in cases:
             with self.subTest(which=which, old=old), tempfile.TemporaryDirectory() as td:
