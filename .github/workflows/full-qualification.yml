@@ -9,7 +9,9 @@ jobs:
   stdlib:
     name: Core conformance (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The Python 3.13 jobs start a real OpenCode twice with an empty home folder. That took 2 to 3.5 minutes each,
+    # and each may take 5; everything else takes about 4. At 10 minutes two pull requests were cut off with no failing test.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       # every leg at once (8 = the whole matrix): the run is as long as its slowest job, not its queue
