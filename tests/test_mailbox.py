@@ -1592,6 +1592,51 @@ class CodexConversations(StoreCase):
         self.assertIsNone(self.box.own_session([host], "unknown"))
 
 
+class AResumedClaudeCodeSession(StoreCase):
+    """Claude Code gives a session it resumes or switches to another id than the one its mailbox server was started with.
+    On Windows a hook's ancestors end at a process of Git Bash that is gone, so they do not lead to Claude Code."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = processes.process_identity(os.getpid())                          # stands for claude.exe
+        self.alice = self.join("codex-souls", host="codex")
+        self.me = self.join("claude-skyrim", host_process=self.host, session_id="started-with")
+        self.alice.send("claude-skyrim", "for you")
+        self.raw = json.dumps({"session_id": "resumed"}).encode()
+        self.says(self.host["start"].split(":")[-1])
+
+    def says(self, start):
+        """What Claude Code keeps about its running session (~/.claude/sessions/<pid>.json)."""
+        folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "1.json").write_text(json.dumps(
+            {"pid": self.host["pid"], "procStart": start, "sessionId": "resumed"}), encoding="utf-8")
+
+    def wait(self, chain):
+        return mailbox.wait_for_mail(self.raw, box=self.box, chain=chain, max_seconds=1, least=0, environ={},
+                                     sleep=lambda s: None)
+
+    def test_gets_its_mail_at_the_end_of_a_turn(self):
+        code, text = self.wait([({"pid": 77, "start": "ft:1"}, "bash.exe")])
+        self.assertEqual(code, mailbox.WAKE_EXIT)
+        self.assertIn("> for you", text)
+        self.assertEqual(self.box.record("claude-skyrim")["session_id"], "resumed")  # senders see its title from now on
+
+    def test_is_told_of_its_mail_with_the_next_prompt(self):
+        with mock.patch.object(processes, "ancestors", return_value=[]), \
+                mock.patch.object(processes, "host_process", return_value=None):
+            self.assertIn("1 unread", mailbox.notice_from_hook(self.raw, box=self.box))
+
+    def test_a_file_left_by_an_ended_program_with_the_same_process_id_is_not_believed(self):
+        self.says("1")
+        self.assertEqual(self.wait([])[0], 0)
+        self.assertIsNone(mailbox.claude_process("resumed"))
+
+    def test_the_hook_s_own_host_comes_before_the_file(self):
+        """A session started from this one's shell is not taken for it, whatever the file says."""
+        self.assertEqual(self.wait([({"pid": 77, "start": "ft:1"}, "claude.exe")])[0], 0)
+
+
 class WakeSwitchCommand(StoreCase):
     """`mailbox.py wake on|off|status`. Off is anyone's to set; on is the user's, from their own terminal."""
 
